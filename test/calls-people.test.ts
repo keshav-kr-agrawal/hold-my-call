@@ -14,7 +14,7 @@ describe.concurrent('what people do', () => {
     const e = await finished(w, (await ask(w, 'Complain about a faulty kettle, call 212 555 0123.')).id);
     expect(e).toMatchObject({ outcome: 'user_unavailable', status: 'completed', reference: '44718' });
     expect((await w.repo.handoffs(e.id))[0]!.callback_number_taken).toBe('+12125550177');
-    expect((await w.repo.report(e.id))!.summary).toContain('call back on +12125550177');
+    expect((await w.repo.report(e.id))!.summary).toContain('call back on +1 212 555 0177');
   }));
 
   it('treats the user\'s voicemail as not answering, and leaves the business off it', () => withWorld({}, async (w) => {

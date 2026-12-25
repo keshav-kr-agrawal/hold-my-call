@@ -99,6 +99,7 @@ audio { width: 100%; }
 .console h1 { font-size: 1.25rem; margin-right: auto; }
 .console h2 { font-size: 1.05rem; margin: 2.25rem 0 .8rem; }
 .console button { padding: .45rem .8rem; font-size: .9rem; }
+.console form label ~ button { align-self: end; min-height: 2.75rem; }
 .stat b { font: 700 1.15rem var(--typed); margin-right: .35rem; }
 .calls { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 25rem), 1fr)); }
 .call { border: 1.5px solid var(--ink); border-radius: 4px; background: #fff; display: flex; flex-direction: column; min-width: 0; }
@@ -121,6 +122,7 @@ td.long { white-space: normal; min-width: 14rem; }
 .empty { border: 1.5px dashed var(--rule); border-radius: 4px; padding: 1.25rem; color: var(--ink-soft); }
 
 @media (max-width: 34rem) {
+  .lane .menu { font-size: 0; }
   .lookup { grid-template-columns: 1fr 1fr; } .lookup button { grid-column: 1 / -1; }
   .slip-top, .field, .boxes, .message { padding-left: 1rem; padding-right: 1rem; }
   .boxes { font-size: .88rem; gap: .45rem .6rem; }
