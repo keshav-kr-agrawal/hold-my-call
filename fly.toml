@@ -1,0 +1,30 @@
+# fly launch --copy-config --no-deploy, then set secrets, then fly deploy. See docs/SETUP.md.
+app = "hold-my-call"
+primary_region = "iad"          # close to Twilio's US1 region
+kill_signal = "SIGTERM"
+kill_timeout = 30
+
+[build]
+
+[env]
+  PORT = "3000"
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  auto_stop_machines = "off"    # a machine that sleeps drops the call it is on
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    path = "/healthz"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "15s"
+
+[deploy]
+  strategy = "immediate"        # one machine only: live calls are held in its memory
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
