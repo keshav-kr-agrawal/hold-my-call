@@ -25,7 +25,7 @@ This project is new. It was designed and built in December 2026, inside the subm
 
 ![A report, with the reference number stamped on the slip and the conversation beside it](docs/images/report.png)
 
-It never pretends to be you, never accepts an offer, and never gives out a date of birth, password, code or card number. When a business asks for one, it leaves that to you.
+Rules you give it, such as "don't say I'm moving", are kept by code: those words are taken out before anything is said, and the website shows you the sentence first. It never pretends to be you, never accepts an offer, and never gives out a date of birth, password, code or card number. When a business asks for one, it leaves that to you.
 
 ## Try it without a phone
 
@@ -39,7 +39,7 @@ npm install
 npm run sim -- --serve
 ```
 
-This runs the real app against a simulated phone network, plays five calls at 20 times normal speed, and leaves the site open at `localhost:3000`. Write a slip there and hand it over: a pretend phone calls in with your code, and you can watch the call from the slip to the report. The operator console is at `/console`, and the terminal prints its login. It shows the logic. It cannot show speech recognition, audio quality or how a real call centre behaves.
+This runs the real app against a simulated phone network, plays five calls at 20 times normal speed, and leaves the site open at `localhost:3000`. Write a slip there and hand it over: a pretend phone calls in with your code, and you can watch the call from the slip to the report. The operator console is at `/console`, and the terminal prints its login. It shows the logic. It cannot show speech recognition, audio quality or how a real call centre behaves, and every recording in it is the same 15 second sample.
 
 ```bash
 npm test

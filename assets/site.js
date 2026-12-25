@@ -17,8 +17,8 @@ document.addEventListener('click', async (ev) => {
   if (copy) { if (await toClipboard(copy.dataset.copy)) { copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 2000); } }
   const share = ev.target.closest('[data-share]');
   if (share) {
-    if (navigator.share) { try { await navigator.share({ title: share.dataset.share, url: location.href.split('?')[0] }); } catch { /* they closed it */ } }
-    else if (await toClipboard(location.href.split('?')[0])) { share.textContent = 'Link copied'; setTimeout(() => { share.textContent = 'Share'; }, 2000); }
+    if (navigator.share) { try { await navigator.share({ title: share.dataset.share, url: share.dataset.url }); } catch { /* they closed it */ } }
+    else if (await toClipboard(share.dataset.url)) { share.textContent = 'Link copied'; setTimeout(() => { share.textContent = 'Share'; }, 2000); }
   }
 });
 /** The browser's own player works without this. Ours matches the page and can be sent to a moment. */

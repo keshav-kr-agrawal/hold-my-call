@@ -2,6 +2,8 @@
 
 One Node process, one Postgres database, two Twilio numbers.
 
+![Four stages from left to right: you hand the call over, the assistant works the menu and holds, a person picks up and you talk, and on the promised day it asks if it happened. If not, it calls back](images/how-it-works.png)
+
 ```
  you ──call──▶ MAIN_NUMBER ──▶ /ws/intake   IntakeSession    takes and confirms the brief
                                    │
@@ -44,9 +46,13 @@ One Node process, one Postgres database, two Twilio numbers.
 
 **A promise is evidence, so nobody may invent one.** `src/brain/promises.ts` finds them with rules. The model may point out others, but only an exact sentence from the transcript is kept, and code works out the date. "I could offer you" is not a promise. The person's name comes from their own greeting.
 
+**What you ask it to keep back is kept back by code.** `src/domain/rules.ts` removes those words before the errand reaches the model or the representative, and a sentence from the model that contains them is thrown away. It matches word stems, so "moving" also stops "move" and "moved", but not "relocating".
+
 **Nobody is rung twice for nothing.** The check-back is agreed in the read-back of the first call. It rings inside waking hours, once more the next day if missed, and then only sends a text. It does not name the business until you say it is a good time, because a voicemail or someone else may have answered. "Stop" ends it.
 
 **The call back carries the whole story.** Each broken promise points at the call that quoted it, so a second or third call can say "it is the second date they have been given". The report shows the same chain. Your phone rings later on these calls, because the quote takes longer to say and you should not pick up to silence.
+
+**Starting a call is one step.** Checking the limits and creating the errand happen in turn, one at a time, so two tabs or a double press cannot call a business twice. This relies on running a single process.
 
 **The practice line skips the wait.** The due day comes `PRACTICE_CHECK_SECONDS` after the call, once, so a person who only dials hears the full loop in one sitting.
 
@@ -71,7 +77,7 @@ One Node process, one Postgres database, two Twilio numbers.
 
 ## Security and privacy
 
-Every webhook and socket must carry a valid Twilio signature, and sockets also carry a token bound to their errand. Account numbers are encrypted with AES-256-GCM. Card numbers are stripped from transcripts. Report links hold 192 random bits; the spoken code needs the phone's last four digits and is rate limited. The website keeps one cookie, the list of report links this browser opened, which scripts cannot read. Callers can delete a finished call: the recording at Twilio, transcript, reference, promises, brief and account numbers go, and the cost, the result and the phone that asked stay. The console sits behind a password. Recordings, transcripts and account numbers are deleted after `RETENTION_DAYS`.
+Every webhook and socket must carry a valid Twilio signature, and sockets also carry a token bound to their errand. Account numbers are encrypted with AES-256-GCM. Card numbers are stripped from transcripts. Report links hold 192 random bits and can do everything, so "Share" gives out a separate signed link that only shows the report; the spoken code needs the phone's last four digits and is rate limited. The website keeps one cookie, the list of report links this browser opened, which scripts cannot read. Callers can delete a finished call: the recording at Twilio, transcript, reference, promises, brief and account numbers go, and the cost, the result and the phone that asked stay. The console sits behind a password. Recordings, transcripts and account numbers are deleted after `RETENTION_DAYS`.
 
 ## What is proven and what is not
 

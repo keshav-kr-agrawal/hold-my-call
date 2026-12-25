@@ -1,3 +1,4 @@
+import { breaksRule, mayTell } from '../domain/rules.js';
 import Anthropic from '@anthropic-ai/sdk';
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
 import { z } from 'zod';
@@ -138,10 +139,13 @@ export class Brain {
   }
 
   async handoffLine(brief: Brief, use: Usage): Promise<string | null> {
+    // It cannot repeat what it was never given.
+    const need = mayTell(brief.need, brief.forbidden);
+    if (!need) return null;
     const r = await this.strong(LineSchema, [
       'Write the one sentence a phone assistant says to a call centre representative so they can start work before the customer joins.',
       'Start with "They". Under 25 words. Plain spoken English, no digits, no phone numbers. State what the customer wants, and nothing that is not in the brief.',
-    ].join('\n'), { errand: brief.need, intent: brief.intent, wants: brief.preferredOutcome }, use);
+    ].join('\n'), { errand: need, intent: brief.intent, wants: brief.preferredOutcome && mayTell(brief.preferredOutcome, brief.forbidden) }, use);
     return r?.line ?? null;
   }
 
@@ -163,7 +167,7 @@ export class Brain {
 
 /** Last check on anything a model wrote before it is spoken to a business. */
 export function safeToSay(line: string, brief: Brief): boolean {
-  if (line.length > 320) return false;
+  if (line.length > 320 || breaksRule(line, brief.forbidden)) return false;
   if (/\b(i|we|they|the customer) (?:\w+ )?(accept|agree|confirm the (?:offer|payment)|authori[sz]e)\b/i.test(line)) return false;
   if (/\b(i am|i'm|this is) (?:the )?(?:customer|account holder)\b/i.test(line)) return false;
   const allowed = brief.identifiers.map((i) => i.value.replace(/\W/g, '').toUpperCase()).join(' ');

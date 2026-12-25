@@ -23,7 +23,7 @@ The video has one idea: **it keeps calling until they do what they said.** Holdi
 | 1:35 | The NOT KEPT stamp. The second call's hold timer | "The day came. No refund. So it called back." |
 | 1:45 | The second representative hears it. **The moment of the film. Leave it alone** | Assistant: "On Tuesday, Priya on your team told them, and I quote..." |
 | 2:05 | You pick up. "You do not need to start again." | Nothing |
-| 2:20 | You, to camera, over a simple diagram | "Conversation Relay listens and speaks on all three calls, `sendDigits` works the menu, and a conference joins you. Claude reads the hard parts; code checks every quote and date. It is for anyone who has been told *five working days*." |
+| 2:20 | You, to camera, then `docs/images/how-it-works.png` | "Conversation Relay listens and speaks on all three calls, `sendDigits` works the menu, and a conference joins you. Claude reads the hard parts; code checks every quote and date. It is for anyone who has been told *five working days*." |
 | 2:45 | The number to dial, and "say: chase my refund, call the practice line". Stop | |
 
 Say that Northwind is a practice business, and that on the practice line the day comes a minute later.

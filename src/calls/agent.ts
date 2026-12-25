@@ -328,7 +328,7 @@ export class AgentSession {
     await this.repo.closeHold(this.legId);
     await this.repo.markMenusWorked(this.callSid);
     await this.remember({ handoffReason: 'human', handoffId: await this.repo.addHandoff(this.errandId, text, confidence) });
-    await this.event(`A person answered (${Math.round(confidence * 100)}% sure)`);
+    await this.event('A person answered');
 
     // Ring the user while we are still introducing ourselves. This overlap is what keeps the wait short.
     const detected = clock.ms();

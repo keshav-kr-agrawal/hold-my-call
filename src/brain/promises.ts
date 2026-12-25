@@ -24,13 +24,17 @@ const add = (d: Day, n: number): Day => partsIn(new Date(Date.UTC(d.y, d.m - 1, 
 const addWorking = (d: Day, n: number): Day => { let x = d; while (n > 0) { x = add(x, 1); if (x.w !== 0 && x.w !== 6) n--; } return x; };
 const monthEnd = (y: number, m: number): Day => partsIn(new Date(Date.UTC(y, m, 0, 12)), 'UTC');
 
+/** "$45 a month" and "a 24 month plan" are not deadlines. */
+const PRICE = /(?:[$£€₹]\s?[\d.,]*\d|\b\d[\d.,]*(?: (?:dollars|pounds|euros|rupees|cents))?|\b(?:dollars|pounds|euros|rupees|cents)) (?:a|per|each|every) (?:hour|day|week|month)\b/g;
+const LENGTH = new RegExp(`\\b(?:${N})[\\s-]+(?:hour|day|week|month)s?[\\s-]+(?:plan|contract|term|deal|offer|subscription|guarantee|warranty|trial|agreement|free|discount|credit|(?:at|of) (?:half|no|free|zero))\\b`, 'g');
+
 /**
  * The moment a spoken deadline runs out, where the customer lives. When a sentence can be read two ways this takes
  * the later one: asking a day late is better than accusing someone a day early.
  */
 export function dueFrom(sentence: string, at: Date, zone: string): Date | null {
   const today = partsIn(at, zone);
-  const t = sentence.toLowerCase();
+  const t = sentence.toLowerCase().replace(PRICE, ' ').replace(LENGTH, ' ');
   const found: Date[] = [];
   const by = (d: Day) => found.push(onDay(d, zone));
 
@@ -76,13 +80,16 @@ const COMMITS = /\b(?:will|shall|(?:is|are|am|'m|'re) going to|should (?:be|reac
 /** Questions, conditions, offers, and things the customer has to do. */
 const NOT_THEIRS = /\?|\b(?:if you|unless|would you|could you|can you|you must|please|(?:you|you'll|you will) (?:need|have) to|you(?:'ll| will) be (?:charged|billed)|might|could|offer you|we (?:open|close)|opening hours)\b/i;
 const CONTACT_YOU = /\b(?:call|ring|phone|email|text|contact|update) (?:you|them)\b|\bget back to (?:you|them)\b|\bbe in touch\b|\blet (?:you|them) know\b|\bcall(?:ing)? (?:you )?back\b|\byou(?:'ll| will) (?:hear from|get a call|receive a call)\b/i;
+/** They said it will not happen. "It will not take longer than five days" still promises something. */
+const REFUSES = /\b(?:(?:will|shall|is|are|am) not|cannot|never|no longer|unable to)\b|(?:won|can|isn|aren|shan)'t\b/i;
+const refuses = (s: string) => REFUSES.test(s.replace(/(?:not|n't) (?:take|be) (?:any )?(?:more|longer|later) than/gi, ''));
 /** Talk about this very call, not about later. */
 const RIGHT_NOW = /\b(?:hold|wait|moment|second|minute|on the line|transfer|put you through|connect)\b/i;
 const NAMED = /\b(?:this is|my name is|my name's|you're (?:speaking|talking) (?:to|with)|you are (?:speaking|talking) (?:to|with)) ([A-Z][a-z]{1,14})\b/g;
 
 export function readPromise(sentence: string, at: Date, zone: string): { due: Date; dated: boolean } | null {
   const s = sentence.replace(/’/g, "'");
-  if (!COMMITS.test(s) || NOT_THEIRS.test(s)) return null;
+  if (!COMMITS.test(s) || NOT_THEIRS.test(s) || refuses(s)) return null;
   const due = dueFrom(s, at, zone);
   if (due) return { due, dated: true };
   // "Someone will call you back" is the promise most often broken, and the one that never has a date.
@@ -97,24 +104,24 @@ const letters = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 export function findPromises(lines: { at: Date; text: string }[], zone: string, picked: string[] = []): Said[] {
   const out: Said[] = [];
   let who: string | null = null;
-  const seen = new Set<string>();
   for (const l of lines) {
     for (const m of l.text.matchAll(NAMED)) who = m[1]!;
     for (const raw of l.text.match(/[^.?!]+[.?!]*/g) ?? []) {
       const quote = tidy(raw);
       if (quote.length < 12 || quote.length > 260) continue;
       const wanted = picked.some((p) => letters(p).length > 10 && letters(p) === letters(raw));
-      const p = readPromise(quote, l.at, zone) ?? (wanted && !quote.includes('?') ? { due: dueFrom(quote, l.at, zone) ?? onDay(add(partsIn(l.at, zone), 3), zone), dated: !!dueFrom(quote, l.at, zone) } : null);
+      const p = readPromise(quote, l.at, zone) ?? (wanted && !quote.includes('?') && !refuses(quote) ? { due: dueFrom(quote, l.at, zone) ?? onDay(add(partsIn(l.at, zone), 3), zone), dated: !!dueFrom(quote, l.at, zone) } : null);
       if (!p) continue;
       // Saying it twice is one promise.
-      const key = p.dated ? String(p.due.getTime()) : 'undated';
-      if (seen.has(key)) continue;
-      seen.add(key);
+      if (out.some((o) => o.dated === p.dated && (!p.dated || Math.abs(o.due.getTime() - p.due.getTime()) < 2 * 3_600_000))) continue;
       out.push({ quote: /^[a-z]/.test(quote) ? quote[0]!.toUpperCase() + quote.slice(1) : quote, who, at: l.at, ...p });
     }
   }
   return out.slice(0, 4);
 }
+
+/** What a voicemail greeting says and a person does not. */
+export const isVoicemail = (text: string) => /\b(?:leave (?:me |us )?(?:a|your) (?:message|name)|after the (?:tone|beep)|voice ?mail|(?:can't|cannot|can not|unable to) (?:come to|take|get to|answer)|(?:have|you've) reached|not available)\b/i.test(text.replace(/’/g, "'"));
 
 export type Answer = 'yes' | 'no' | 'later' | 'stop' | 'hello' | 'unclear';
 /** What someone means when asked whether it happened, or whether now is a good time. */
@@ -122,8 +129,11 @@ export function readAnswer(text: string): Answer {
   const t = spokenDigits(text).toLowerCase().replace(/’/g, "'").replace(/[.!,]+/g, ' ').trim();
   if (/\b(?:stop (?:calling|ringing|asking)|(?:don't|do not|never) (?:call|ring|ask)|leave it|forget (?:it|about it)|never ?mind|not interested)\b/.test(t)) return 'stop';
   if (/\b(?:busy|bad time|not (?:a good time|now|right now)|later|(?:call|ring|ask|try) (?:me )?(?:again |back )?(?:tomorrow|another)|in a meeting|driving)\b/.test(t)) return 'later';
-  if (/\b(?:no|nope|nah|nothing|not yet|hasn't|didn't|haven't|has not|did not|have not|never|still (?:waiting|nothing)|no sign|not (?:come|arrived|happened|here|done|received))\b/.test(t)) return 'no';
-  if (/\b(?:yes|yeah|yep|yup|sure|ok|okay|go ahead|please do|do it|it (?:did|has|came|arrived|worked)|came|arrived|sorted|received|got it|all done|fine|go on)\b/.test(t)) return 'yes';
+  if (/\b(?:(?:don't|do not) know|not sure|(?:haven't|have not) (?:checked|looked|had (?:a chance|time))|(?:have|need|let me) (?:to )?(?:check|look))\b/.test(t)) return 'later';
+  // "No problem" is a yes. After that, any "not" is a no: a promise must never be marked as kept by mistake.
+  const u = t.replace(/\b(?:no|not a) (?:problem|worries|bother)\b|\bwhy not\b/g, 'yes');
+  if (/\b(?:no|nope|nah|not|nothing|none|never|cannot|still waiting)\b|n't\b/.test(u)) return 'no';
+  if (/\b(?:yes|yeah|yep|yup|sure|ok|okay|go ahead|please do|do it|it (?:did|has|came|arrived|worked)|came|arrived|sorted|received|got it|all done|fine|go on)\b/.test(u)) return 'yes';
   if (/^(?:hello|hi|hey|who(?:'s| is) (?:this|that|calling)|speaking|yes who|\W)+\??$/.test(t)) return 'hello';
   return 'unclear';
 }

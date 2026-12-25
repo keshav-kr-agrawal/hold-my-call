@@ -40,6 +40,16 @@ export class Switchboard {
   }
   async settle() { while (this.work.size) await Promise.all([...this.work]); }
 
+  private queues = new Map<string, Promise<unknown>>();
+  /** One at a time for each key. There is only ever one process (see docs/ARCHITECTURE.md), so memory is enough. */
+  private inTurn<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const mine = (this.queues.get(key) ?? Promise.resolve()).catch(() => {}).then(fn);
+    this.queues.set(key, mine);
+    const done = () => { if (this.queues.get(key) === mine) this.queues.delete(key); };
+    mine.then(done, done);
+    return mine;
+  }
+
   usage = (errandId: string | null, userId: string | null) => (model: string, tokensIn: number, tokensOut: number) => {
     const r = llmRate(model);
     this.background(this.d.repo.charge({ errandId, userId, kind: 'llm', units: 1, unitPrice: tokensIn * r.in + tokensOut * r.out }));
@@ -66,12 +76,18 @@ export class Switchboard {
   }
 
   /** Records the errand, then dials if the rules allow it. A refusal still leaves a report behind. */
-  async submit(brief: Brief, actor: 'user' | 'operator'): Promise<{ errand: Errand; verdict: Verdict }> {
+  async submit(brief: Brief, actor: 'user' | 'operator', behind?: Promised): Promise<{ errand: Errand; verdict: Verdict }> {
     const { repo } = this.d;
-    const verdict = await this.check(brief.userId, brief.target);
-    const errand = await repo.createErrand(brief);
+    // Looking and starting are one step, or two presses at once would both find the line free.
+    const { verdict, errand } = await this.inTurn('start', async () => {
+      const v = await this.check(brief.userId, brief.target);
+      const made = await repo.createErrand(brief);
+      if (behind && v.ok) await repo.startChase(behind.id, made.id);
+      if (!v.ok) await this.finish(made.id, v.outcome, v.say);
+      return { verdict: v, errand: made };
+    });
     await repo.audit(actor, 'errand.create', 'errand', errand.id, { target: brief.target, intent: brief.intent });
-    if (!verdict.ok) { await this.finish(errand.id, verdict.outcome, verdict.say); return { errand: (await repo.errand(errand.id))!, verdict }; }
+    if (!verdict.ok) return { errand: (await repo.errand(errand.id))!, verdict };
     if (!brief.handoffLine) {
       this.background(this.d.brain.handoffLine(brief, this.usage(errand.id, brief.userId)).then((line) =>
         repo.setHandoffLine(brief.id, line && safeToSay(line, brief) ? line : plainHandoffLine(brief))));
@@ -105,7 +121,6 @@ export class Switchboard {
 
   /* ---------- what they said they would do ---------- */
 
-  /** Rings the customer to ask whether it happened. False when it is not the moment to. */
   /** The practice line does not make anyone wait for the day: it comes once, soon after the first call of a story. */
   hurries(brief: Pick<Brief, 'target'>) { return this.d.cfg.CHECK_BACK && this.d.cfg.PRACTICE_CHECK_SECONDS > 0 && brief.target === this.d.cfg.MOCK_NUMBER; }
   private async hurry(errandId: string, brief: Brief) {
@@ -119,21 +134,34 @@ export class Switchboard {
     await repo.askAgain(first.id, new Date(clock.ms() + cfg.PRACTICE_CHECK_SECONDS * 1000));
     clock.after(cfg.PRACTICE_CHECK_SECONDS * 1000 + 100, () => this.background(this.askDue())).unref();
   }
+  /** Rings the customer to ask whether it happened. False when it is not the moment to. */
   async checkOn(promiseId: string): Promise<boolean> {
+    const p = await this.d.repo.promise(promiseId);
+    const e = p && await this.d.repo.errand(p.errandId);
+    return !!e && this.inTurn(`ask:${e.userId}`, () => this.ringAbout(promiseId));
+  }
+  /** The check-back call each customer is on, so two promises due together do not ring one phone twice. */
+  private asking = new Map<string, string>();
+  isAsking = (userId: string, p: Promised) => !!p.callSid && this.asking.get(userId) === p.callSid;
+  private async ringAbout(promiseId: string): Promise<boolean> {
     const { repo, phone, cfg } = this.d;
     const p = await repo.promise(promiseId);
     const e = p && await repo.errand(p.errandId);
     if (!p || !e || !e.code || p.status !== 'waiting') return false;
     const user = await repo.user(e.userId);
     const day = new Date(clock.ms() - 86_400_000);
-    if (user.blockedAt || await repo.activeErrand(user.id) || await repo.spentSince(day) >= cfg.GLOBAL_DAILY_CAP_CENTS) return false;
-    if (p.callSid && ['queued', 'ringing', 'in-progress', 'initiated'].includes(await phone.callStatus(p.callSid).catch(() => ''))) return false;
+    if (user.blockedAt || await repo.activeErrand(user.id) || await repo.spentSince(day) >= cfg.GLOBAL_DAILY_CAP_CENTS
+      || await repo.spentSince(day, user.id) >= (user.spendCapPerDay ?? cfg.USER_DAILY_CAP_CENTS)) return false;
+    for (const sid of new Set([p.callSid, this.asking.get(user.id)])) {
+      if (sid && ['queued', 'ringing', 'in-progress', 'initiated'].includes(await phone.callStatus(sid).catch(() => ''))) return false;
+    }
     // Rung once more the next day if this one is missed, then never again.
     await repo.askAgain(p.id, p.asks === 0 ? new Date(clock.ms() + 86_400_000) : null);
     const { sid } = await phone.placeCall({
       to: user.phone, from: cfg.MAIN_NUMBER, url: this.url(`/twilio/check?p=${p.id}`),
       statusCallback: this.url(`/twilio/status/check?p=${p.id}`), amdCallback: this.url(`/twilio/check-amd?p=${p.id}`), ringSeconds: TIMING.userRing / 1000, maxSeconds: 300,
     });
+    this.asking.set(user.id, sid);
     await repo.asked(p.id, sid);
     await repo.audit('agent', 'promise.ask', 'promise', p.id, { sid });
     return true;
@@ -152,6 +180,7 @@ export class Switchboard {
     const p = await repo.promise(promiseId);
     const e = p && await repo.errand(p.errandId);
     if (!p || !e) return;
+    if (this.asking.get(e.userId) === body.CallSid) this.asking.delete(e.userId);
     await repo.charge({ errandId: e.id, userId: e.userId, kind: 'voice', units: billedMinutes(Number(body.CallDuration ?? 0)), unitPrice: outboundRate(cfg, body.To ?? '') });
     if (p.status === 'waiting' && !p.askAt && e.code) {
       const b = await repo.brief(e.briefId);
@@ -178,10 +207,16 @@ export class Switchboard {
     return { line: brokenPromiseLine({ who: p.who, day, quote: p.quote }, reference && sayCode(reference), trail.length + 1), reference, day };
   }
   /** Calls them back about something they said and did not do. The errand is new; the words are theirs. */
-  async chase(promiseId: string, actor: 'user' | 'operator'): Promise<{ errand: Errand | null; verdict: Verdict }> {
+  chase(promiseId: string, actor: 'user' | 'operator') { return this.inTurn(`chase:${promiseId}`, () => this.callBack(promiseId, actor)); }
+  /** Until a call has put you through to somebody, it has not been quoted to anyone who matters. */
+  async quoted(p: Promised): Promise<boolean> {
+    const c = p.chasedBy ? await this.d.repo.errand(p.chasedBy) : null;
+    return !!c && (!isOver(c.status) || c.outcome === 'connected' || c.outcome === 'not_heard' || c.outcome === 'authentication_required');
+  }
+  private async callBack(promiseId: string, actor: 'user' | 'operator'): Promise<{ errand: Errand | null; verdict: Verdict }> {
     const { repo } = this.d;
     const p = (await repo.promise(promiseId))!;
-    if (p.chasedBy) return { errand: await repo.errand(p.chasedBy), verdict: { ok: true } };
+    if (p.chasedBy && await this.quoted(p)) return { errand: await repo.errand(p.chasedBy), verdict: { ok: true } };
     await repo.settlePromise(p.id, 'broken');
     const e = (await repo.errand(p.errandId))!;
     const old = await repo.brief(e.briefId);
@@ -194,8 +229,7 @@ export class Switchboard {
       identifiers: [...old.identifiers.filter((i) => i.label !== 'reference number'), ...(reference ? [{ label: 'reference number', value: reference }] : [])],
     });
     await repo.setHandoffLine(brief.id, line);
-    const sent = await this.submit({ ...brief, handoffLine: line }, actor);
-    await repo.startChase(p.id, sent.errand.id);
+    const sent = await this.submit({ ...brief, handoffLine: line }, actor, p);
     await repo.audit(actor, 'promise.chase', 'promise', p.id, { errand: sent.errand.id });
     return sent;
   }
@@ -377,7 +411,10 @@ export class Switchboard {
     if (e.status === 'connected') return this.bridgeOver(e);
     if (e.status === 'dialing') return this.finish(e.id, 'no_answer', status === 'busy' ? 'The number was busy.' : 'The call was not answered.');
     if (e.status === 'human_detected' || e.status === 'bridging') return this.finish(e.id, 'line_dropped', 'They hung up before you could be joined.');
-    if (e.attempts < cfg.MAX_ATTEMPTS) {
+    const target = (await repo.brief(e.briefId)).target;
+    const day = new Date(clock.ms() - 86_400_000);
+    const may = !(await repo.user(e.userId)).blockedAt && !(await repo.blocked(target)) && await repo.spentSince(day) < cfg.GLOBAL_DAILY_CAP_CENTS;
+    if (e.attempts < cfg.MAX_ATTEMPTS && may) {
       const secs = this.heldFor(e);
       await repo.line(e.id, 'event', `The line dropped after ${minutes(secs)}. Calling back, using the same menu path.`);
       this.text(e, `The line dropped after ${minutes(secs)} on hold. I'm calling them back now, you don't need to do anything.`);
@@ -448,7 +485,10 @@ export class Switchboard {
     try { said = JSON.parse(body.TranscriptionData ?? '{}').transcript ?? ''; } catch { return; }
     if (!said.trim()) return;
     // On the target's leg, inbound audio is the business and outbound audio is what we play them: the user.
-    await this.d.repo.line(errandId, body.Track === 'outbound_track' ? 'user' : 'line', said.trim());
+    const yours = body.Track === 'outbound_track';
+    await this.d.repo.line(errandId, yours ? 'user' : 'line', said.trim());
+    // However late your words arrive, a report must not go on saying nobody heard you.
+    if (yours && (await this.d.repo.errand(errandId))?.outcome === 'not_heard') this.background(this.writeReport(errandId, true));
   }
 
   /* ---------- ending ---------- */
@@ -538,6 +578,8 @@ export class Switchboard {
         brief: { errand: brief.need, business: brief.targetLabel, wanted: brief.preferredOutcome, customer_rules: brief.forbidden },
         outcome, transcript: afterHuman.map((l) => `${l.speaker.toUpperCase()}: ${l.text}`).join('\n').slice(0, 60_000),
       }, this.usage(errandId, e.userId));
+      // The model takes a while. If you deleted the call meanwhile, nothing it wrote may come back.
+      if (!(await repo.errand(errandId))?.code) return;
       if (r) {
         summary = r.summary;
         await keep(r.promises);
@@ -605,9 +647,12 @@ export class Switchboard {
     await this.askDue();
     const before = new Date(clock.ms() - cfg.RETENTION_DAYS * 86_400_000);
     for (const r of await repo.expiredRecordings(before)) {
-      await phone.deleteRecording(r.recording_sid);
-      await repo.setRecording(r.call_sid, null, null);
-      await repo.audit('agent', 'recording.expire', 'recording', r.recording_sid);
+      // One that Twilio will not delete must not hold up everything after it. It is tried again next time.
+      try {
+        await phone.deleteRecording(r.recording_sid);
+        await repo.setRecording(r.call_sid, null, null);
+        await repo.audit('agent', 'recording.expire', 'recording', r.recording_sid);
+      } catch (err) { this.d.log.error({ err, recording: r.recording_sid }, 'could not delete an expired recording'); }
     }
     await repo.forget(before);
     // A status webhook sent while we were restarting is lost for good, so ask instead of waiting for it.

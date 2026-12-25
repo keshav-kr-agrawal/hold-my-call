@@ -42,7 +42,7 @@ export async function mayCall(cfg: Config, f: PolicyFacts): Promise<Verdict> {
   const practice = f.target === cfg.MOCK_NUMBER;
   if (!practice && !cfg.OPEN_DIALING && !cfg.ALLOWED_TARGETS.includes(f.target)) {
     return no('not_allowed', cfg.MOCK_NUMBER
-      ? 'On this public demo I can only call the practice business, Northwind Broadband. Say practice line, and I will call them.'
+      ? `On this public demo I can only call the practice business, Northwind Broadband${cfg.ALLOWED_TARGETS.length ? ', and a few that have agreed to it' : ''}. Say practice line, and I will call them.`
       : 'I am not set up to call that number yet.');
   }
   if (f.userActive >= 1) return no('not_allowed', 'I am already on a call for you. Say cancel if you want me to stop it first.');

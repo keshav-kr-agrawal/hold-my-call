@@ -49,6 +49,8 @@ export class Line {
   private relayStart = 0;
   private transcriptUrl: string | null = null;
   over = false;
+  /** Something is listening: the app's relay, or the other people in the room. */
+  get heard() { return !!this.ws || !!this.room; }
 
   constructor(readonly net: SimTwilio, readonly from: string, readonly to: string, readonly direction: 'inbound' | 'outbound-api', readonly statusUrl?: string) { net.lines.set(this.sid, this); }
 

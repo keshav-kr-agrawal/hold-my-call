@@ -138,3 +138,43 @@ describe('the rest of the site', () => {
     expect((await get('/console/calls?page=-4&show=zzz', { headers: operator })).status).toBe(200);
   });
 });
+
+it('counts wrong passwords by the address our own proxy saw, not one the visitor made up', async () => {
+  const wrong = (i: number) => get('/console', { headers: { authorization: `Basic ${Buffer.from('operator:guess').toString('base64')}`, 'x-forwarded-for': `10.0.0.${i}, 203.0.113.9` } });
+  const seen = await Promise.all(Array.from({ length: 25 }, (_, i) => wrong(i)));
+  expect(seen.filter((r) => r.status === 429).length).toBe(5);
+  expect((await get('/console', { headers: { ...operator, 'x-forwarded-for': '203.0.113.9' } })).status).toBe(200);
+});
+it('keeps cleaning up when one recording cannot be deleted', async () => {
+  const user = await w.repo.userByPhone('+14155550188');
+  const brief = await w.repo.confirmBrief({ userId: user.id, intent: 'other', need: 'test', target: SHOP, targetLabel: 'Acme', identifiers: [], forbidden: [], preferredOutcome: null });
+  const old = new Date(clock.ms() - 60 * 86_400_000);
+  for (const sid of ['REstuck', 'REfine']) {
+    const e = await w.repo.createErrand(brief);
+    await w.repo.addLeg({ errandId: e.id, role: 'target', callSid: `CA${sid}`, from: MAIN, to: SHOP, direction: 'outbound', startedAt: old, endedAt: old, status: 'completed' });
+    await w.repo.setRecording(`CA${sid}`, sid, '/x');
+    await w.db.query(`update errands set status='failed', outcome_code='error', ended_at=$2, created_at=$2 where id=$1`, [e.id, old]);
+  }
+  const real = w.net.deleteRecording.bind(w.net);
+  w.net.deleteRecording = async (sid: string) => { if (sid === 'REstuck') throw new Error('no'); return real(sid); };
+  await w.sb.tick();
+  w.net.deleteRecording = real;
+  expect(w.net.deleted).toContain('REfine'); expect(w.net.deleted).not.toContain('REstuck');
+});
+
+it('replaces the old slip when it is changed, and shows what will be said', async () => {
+  const first = (await write({ need: 'cancel my order because I am moving' })).headers.get('location')!;
+  const shown = await (await get(first)).text();
+  expect(shown).toContain('They would like to cancel their order.');
+  const code = await codeOf(first);
+  const form = await (await get(`/?edit=${first.slice(7)}`)).text();
+  const edit = /name="edit" value="([^"]+)"/.exec(form)![1]!;
+  const second = (await write({ edit })).headers.get('location')!;
+  expect(await w.repo.draftByCode(code)).toBeNull();
+  expect((await get(second)).status).toBe(200); expect((await get(first)).status).toBe(410);
+});
+it('lists a report that was opened by its link', async () => {
+  const e = (await w.repo.recentErrands(50)).find((x) => x.code)!;
+  const cookie = (await get(`/r/${e.token}`)).headers.get('set-cookie')!.split(';')[0]!;
+  expect(await (await get('/calls', { headers: { cookie } })).text()).toContain(`/r/${e.token}`);
+});

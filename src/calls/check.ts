@@ -2,7 +2,7 @@ import type { WebSocket } from 'ws';
 import { TIMING } from '../config.js';
 import { Timers, clock } from '../clock.js';
 import { Relay, type Setup } from '../telephony/relay.js';
-import { readAnswer, type Answer } from '../brain/promises.js';
+import { isVoicemail, readAnswer, type Answer } from '../brain/promises.js';
 import { sayDay } from '../domain/days.js';
 import { zoneOf } from '../domain/phone.js';
 import type { Brief, Promised } from '../domain/types.js';
@@ -26,7 +26,7 @@ export class CheckSession {
     this.relay = new Relay(ws, {
       onSetup: (s) => this.setup(s),
       onPartial: () => this.timers.clear('silence'),
-      onSpeech: (t) => this.heard(readAnswer(t)),
+      onSpeech: (t) => (this.stage === 'greet' && isVoicemail(t) ? this.leave() : this.heard(readAnswer(t))),
       onDigit: (d) => (d === '1' ? this.heard('yes') : d === '2' ? this.heard('no') : d === '9' ? this.heard('stop') : undefined),
       onClose: () => this.timers.clearAll(),
     }, sb.d.log);
@@ -60,6 +60,9 @@ export class CheckSession {
     this.sb.background(this.relay.end({ reason: 'goodbye' }));
   }
 
+  /** A recording gets no message at all. */
+  private leave() { this.stage = 'done'; this.timers.clearAll(); this.sb.background(this.relay.end({ reason: 'voicemail' })); }
+
   private async heard(a: Answer): Promise<void> {
     if (this.stage === 'done' || !this.p || !this.brief) return;
     this.timers.clear('silence');
@@ -71,6 +74,12 @@ export class CheckSession {
     }
     if (this.stage === 'greet') {
       if (a === 'later' || a === 'no') return this.tomorrow();
+      if (a !== 'yes') {
+        // Somebody else may have picked up, so say no more than this until they agree.
+        if (++this.unclear >= 2) return this.close('I will try another time. Goodbye.');
+        return this.ask('This is an automated call for the person who asked me to ring a business for them. If that is you, say yes to go on, or not now.');
+      }
+      this.unclear = 0;
       this.stage = 'happened';
       const day = sayDay(this.p.saidAt, await zoneOf((await this.repo.user(this.brief.userId)).phone));
       const said = this.p.quote.replace(/[.\s]+$/, '');

@@ -23,6 +23,7 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, async ()
   clearInterval(ticking);
   setTimeout(() => process.exit(1), 10_000).unref();
   await app.close();
+  await Promise.race([sb.settle(), new Promise((r) => setTimeout(r, 7_000))]);
   await db.close();
   process.exit(0);
 });

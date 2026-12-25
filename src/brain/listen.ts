@@ -132,10 +132,15 @@ export function listen(text: string, ctx: ListenContext): Heard {
   return { ...base, kind: 'announcement', confidence: 1 - human };
 }
 
+const FIRM = "(?:the )?((?:[A-Z][\\w&'’]*)(?:\\s+(?:of |and |& )?[A-Z][\\w&'’]*){0,3})";
+const WELCOME = new RegExp(`\\b(?:[Tt]hank you for calling|[Ww]elcome to|[Yy]ou(?:'ve| have) reached)\\s+${FIRM}`);
+/** Small shops have no menu, and the opening words of a call can be lost while the line connects. A person says the name too. */
+const PICKS_UP = new RegExp(`^(?:[Hh]ello|[Hh]i|[Gg]ood (?:morning|afternoon|evening)),? ${FIRM},? (?:[Tt]his is|[A-Z]\\w+ speaking|[Yy]ou(?:'re| are) (?:speaking|through)|[Hh]ow (?:can|may))`);
+
 /** "Thank you for calling Acme Appliances." gives the business the name the caller never said. */
 export function businessName(text: string): string | null {
-  const m = /\b(?:[Tt]hank you for calling|[Ww]elcome to|[Yy]ou(?:'ve| have) reached)\s+(?:the )?((?:[A-Z][\w&'’]*)(?:\s+(?:of |and |& )?[A-Z][\w&'’]*){0,3})/.exec(text);
-  return m && !/^(Our|Your|A|An|This|Please|For|If)\b/.test(m[1]!) ? m[1]! : null;
+  const name = (WELCOME.exec(text) ?? PICKS_UP.exec(text))?.[1];
+  return name && !/^(Our|Your|A|An|This|Please|For|If|How|You|It|My|Sir|Madam)\b/.test(name) ? name : null;
 }
 
 /* ---- things a representative says once we have one ---- */

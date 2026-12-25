@@ -1,3 +1,4 @@
+import { breaksRule, mayTell } from '../src/domain/rules.js';
 import { randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
@@ -76,5 +77,20 @@ describe('hearing music', () => {
     expect(listenTo((t) => 6000 * Math.sin(2 * Math.PI * 440 * t))).toEqual(['music']);
     expect(listenTo((t) => (t % 0.25 < 0.15 ? 6000 * Math.sin(2 * Math.PI * 200 * t) : 0))).toEqual(['speech']);
     expect(listenTo(() => 0)).toEqual(['silence']);
+  });
+});
+
+describe('keeping back what the customer asked to keep back', () => {
+  it.each([
+    ['Cancel my broadband because I am moving house', ["Don't say I'm moving"], 'Cancel my broadband'],
+    ['Cancel my broadband because I am moving house, and ask about a refund', ["Be polite, and don't mention that I am moving"], 'Cancel my broadband, and ask about a refund'],
+    ['Cancel my broadband, we move on Friday', ['never tell them I am moving'], 'Cancel my broadband'],
+    ['Stop my moving service', ["don't say I'm moving"], null],
+    ['Cancel my broadband as soon as possible', ["don't accept any offer"], 'Cancel my broadband as soon as possible'],
+    ['Cancel my broadband because it is slow', ["Don't say I'm moving"], 'Cancel my broadband because it is slow'],
+  ])('%s, %j', (need, rules, told) => { expect(mayTell(need, rules)).toBe(told); });
+  it('also stops a model from saying it', () => {
+    expect(breaksRule('They would like to cancel because they have moved.', ["Don't say I'm moving"])).toBe(true);
+    expect(breaksRule('They would like to cancel their broadband.', ["Don't say I'm moving"])).toBe(false);
   });
 });

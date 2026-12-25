@@ -63,7 +63,7 @@ describe('telling people from recordings', () => {
   });
 });
 
-it.each([['Thank you for calling Acme Appliances.', 'Acme Appliances'], ['Welcome to the Bank of Ohio. Calls may be recorded.', 'Bank of Ohio'], ['Thank you for calling. Please hold.', null]])('learns a name: %s', (t, n) => expect(businessName(t)).toBe(n));
+it.each([['Thank you for calling Acme Appliances.', 'Acme Appliances'], ['Welcome to the Bank of Ohio. Calls may be recorded.', 'Bank of Ohio'], ['Thank you for calling. Please hold.', null], ['Hello, Acme Appliances, this is Dana speaking. How can I help you?', 'Acme Appliances'], ['Good morning, Acme Appliances, how can I help?', 'Acme Appliances'], ['Hello, this is Dana, how can I help you?', null], ['Hello, Dana speaking.', null], ['Hi, How can I help?', null]])('learns a name: %s', (t, n) => expect(businessName(t)).toBe(n));
 
 describe('choosing a key', () => {
   const main = parseOptions('For sales and new customers, press 1. For billing and payments, press 2. To report a fault, press 3. To change or cancel your service, press 4. To hear these options again, press 9.');
@@ -111,7 +111,7 @@ describe('taking the brief', () => {
 });
 
 describe('what a model may say to a business', () => {
-  const b = { identifiers: [{ label: 'account', value: '88120034' }] } as Brief;
+  const b = { identifiers: [{ label: 'account', value: '88120034' }], forbidden: [] as string[] } as Partial<Brief> as Brief;
   it.each([
     ['They would like to cancel their broadband.', true],
     ['The account number is 8812 0034.', true],

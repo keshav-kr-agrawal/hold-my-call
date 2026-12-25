@@ -281,8 +281,8 @@ code { font-size: .95em; background: #1b25470f; border-radius: 3px; padding: .1e
   .call-in { grid-template-columns: 1fr; gap: 1rem; } .qr, .only-wide { display: none; } .only-narrow { display: block; } .call-in .button { display: flex; min-height: 3.5rem; font-size: 1.1875rem; }
   .calls-list a { grid-template-columns: 1fr; } .result { text-align: left; }
   .lines > div { grid-template-columns: 3.4rem 1fr; } .report .lines p, .report .lines .event p { grid-column: 2; }
-  .desk { grid-template-columns: 1fr; } .rail { position: static; height: auto; padding: 1rem 0 .5rem; gap: .85rem; } .rail .brand, .spend { padding: 0 1.25rem; }
-  .rail nav { display: flex; overflow-x: auto; padding: 0 .75rem; } .rail nav a { gap: .5rem; }
+  .desk { grid-template-columns: minmax(0, 1fr); } .rail { position: static; height: auto; padding: 1rem 0 .5rem; gap: .85rem; } .rail .brand, .spend { padding: 0 1.25rem; }
+  .rail nav { display: flex; overflow-x: auto; padding: 0 .75rem; } .rail nav a { gap: .4rem; padding-inline: .6rem; }
   /* a table row reads as a card */
   .scroll thead { display: none; } .scroll table, .scroll tbody, .scroll tr { display: block; }
   .scroll tr { border: 1px solid var(--line); border-radius: 8px; padding: .5rem .9rem; margin-top: .75rem; }

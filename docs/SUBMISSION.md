@@ -28,6 +28,7 @@ Dates, requirements and criteria below were checked against the hackathon page o
 - [ ] Repository public, MIT licence visible in its About section
 - [ ] Video on YouTube, public, under three minutes
 - [ ] Devpost form: Track 1, description, number, repository, video, and [ARCHITECTURE.md](ARCHITECTURE.md) as the optional architecture write-up
+- [ ] Images on the form: `images/devpost-thumbnail.png` as the thumbnail, then `how-it-works.png`, `report.png` and `home.png`, all in `docs/images`
 - [ ] Testing instructions, below, on the form
 - [ ] `PRACTICE_CHECK_SECONDS=45` and `MOCK_HOLD_SECONDS=40` during judging, and `MOCK_REP_NUMBER` empty so nobody has to be awake
 - [ ] Phone calls to the judges' countries allowed in Twilio's geo permissions

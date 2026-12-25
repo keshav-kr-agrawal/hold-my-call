@@ -3,13 +3,13 @@ import type { Config } from '../../config.js';
 import type { Draft, DraftBody, Errand } from '../../domain/types.js';
 import { showPhone } from '../../domain/phone.js';
 import { OUTCOME_TEXT, isOver } from '../../domain/state.js';
-import { sentence, toYou } from '../../domain/words.js';
+import { plainHandoffLine, sentence, toYou } from '../../domain/words.js';
 import { Html, h, page } from '../html.js';
 import { STATUS_TEXT, foot, top } from './shared.js';
 
 export type FormErrors = Partial<Record<'target' | 'need' | 'avoid' | 'account' | 'name', string>>;
 /** target is what they typed here, not yet a checked number. */
-export interface FormState { values: Partial<DraftBody>; errors: FormErrors }
+export interface FormState { values: Partial<DraftBody>; errors: FormErrors; /** The slip this one replaces. */ edit?: string }
 
 const canCallOthers = (cfg: Config) => cfg.OPEN_DIALING || cfg.ALLOWED_TARGETS.length > 0;
 
@@ -19,7 +19,7 @@ function form(cfg: Config, s: FormState): Html {
   const aria = (k: keyof FormErrors) => (s.errors[k] ? h` aria-invalid="true" aria-describedby="${k}-err"` : '');
   const others = canCallOthers(cfg); const practice = !!cfg.MOCK_NUMBER;
   const picked = !others || (practice && (v.practice ?? true));
-  return h`<form class="slip write" id="write" method="post" action="/start#write" novalidate>
+  return h`<form class="slip write" id="write" method="post" action="/start#write" novalidate>${s.edit ? h`<input type="hidden" name="edit" value="${s.edit}">` : ''}
 <div class="slip-top"><h2>While you’re out</h2></div>
 <div class="field"><span class="label" id="who">Call</span>
 ${practice && others ? h`<div class="pick" role="radiogroup" aria-labelledby="who"><label><input type="radio" name="who" value="practice"${picked ? h` checked` : ''}><span>The practice line</span></label><label><input type="radio" name="who" value="other"${picked ? '' : h` checked`}><span>A real business</span></label></div>` : h`<input type="hidden" name="who" value="${practice ? 'practice' : 'other'}">`}
@@ -115,6 +115,7 @@ export function confirm(cfg: Config, d: Draft): string {
 <div class="field wide"><dt>Call</dt><dd>${b.label ? `${b.label}, ` : ''}${showPhone(b.target)}</dd></div>
 <div class="field wide"><dt>What you need</dt><dd>${sentence(b.need)}</dd></div>
 ${b.avoid ? h`<div class="field wide"><dt>Rules for me</dt><dd>${sentence(b.avoid)}</dd></div>` : ''}
+<div class="field wide"><dt>What I will tell them, more or less</dt><dd>“${plainHandoffLine({ need: b.need, preferredOutcome: null, forbidden: b.avoid ? [b.avoid] : [] })}”</dd></div>
 ${b.name ? h`<div class="field wide"><dt>Your name</dt><dd>${b.name}</dd></div>` : ''}${b.account ? h`<div class="field wide"><dt>Account or order number</dt><dd>${b.account}</dd></div>` : ''}
 </dl><div class="slip-end"><a href="/?edit=${d.token}#write">Change something</a></div></article></main>${foot(cfg)}`, { cls: 'plain-page', refresh: 5 });
 }
@@ -151,7 +152,7 @@ ${cfg.ANTHROPIC_API_KEY ? h`<li><b>Anthropic</b> provides the language model tha
 <p>We do not sell your information or use it for advertising.</p>
 <h2>How long</h2><p>Recordings, transcripts and account numbers are deleted after ${cfg.RETENTION_DAYS} days, unless you press “Keep this recording”. Your request, the summary, the reference number and what they promised stay in your report until you delete it. To delete a call now, open its report and press “Delete this call”. How it ended, what it cost and which phone number asked for it are kept after that, for our accounts and to prevent misuse.</p>
 <h2>Cookies</h2><p>One, called <code>calls</code>. It remembers which reports belong to this browser. There is no tracking.</p>
-<h2>Links</h2><p>Anyone who has the link to a report can open it. Share it only with people who should hear the call.</p>
+<h2>Links</h2><p>“Share” makes a link that lets people read and hear a report but change nothing. The address of the report itself can also delete it and place calls, so keep that one to yourself.</p>
 <h2>Contact</h2><p>To see, correct or delete anything else, write to ${contact(cfg)}.</p>`);
 
 export const terms = (cfg: Config): string => legal(cfg, 'Terms', '/terms', 'What Hold My Call will do, and what it asks of you.', h`

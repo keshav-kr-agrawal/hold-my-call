@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { clock } from '../src/clock.js';
 import { loadConfig, type Config } from '../src/config.js';
-import { openDb } from '../src/db/index.js';
+import { emptyDb, openDb } from '../src/db/index.js';
 import type { Brain } from '../src/brain/llm.js';
 import { buildApp } from '../src/web/server.js';
 import { speechMs } from '../src/domain/words.js';
@@ -11,6 +11,7 @@ export const USER = '+14155550142';
 export const MAIN = '+14155550100';
 export const PRACTICE = '+14155550199';
 
+let blank: Promise<Blob> | undefined;
 /** The whole product running in one process, with a pretend phone network around it. */
 export async function makeWorld(o: { scale?: number; port?: number; env?: Record<string, string>; brain?: Brain; dataDir?: string } = {}) {
   if (o.scale) clock.setScale(o.scale);
@@ -21,7 +22,8 @@ export async function makeWorld(o: { scale?: number; port?: number; env?: Record
     MAIN_NUMBER: MAIN, MOCK_NUMBER: PRACTICE, ENCRYPTION_KEY: randomBytes(32).toString('base64'), CONSOLE_PASSWORD: 'simulator-only',
     LOG_LEVEL: 'silent', ...o.env,
   });
-  const db = await openDb({ dataDir: o.dataDir, url: process.env.SIM_DATABASE_URL });
+  const url = process.env.SIM_DATABASE_URL;
+  const db = await openDb({ dataDir: o.dataDir, url, from: o.dataDir || url ? undefined : await (blank ??= emptyDb()) });
   const net = new SimTwilio({ publicUrl: cfg.PUBLIC_URL, localUrl: '', accountSid: cfg.TWILIO_ACCOUNT_SID, authToken });
   const start = async (port = o.port ?? 0) => {
     const built = await buildApp({ cfg, db, phone: net, brain: o.brain });
@@ -109,6 +111,8 @@ export class Business implements Person {
   private wake() { for (const w of this.waiting.splice(0)) w(); }
   async say(...lines: string[]) {
     const line = this.line!;
+    // Opening the socket takes real time, which 20 times normal speed would turn into a lost greeting.
+    for (const stop = Date.now() + 2_000; !line.heard && !line.over && Date.now() < stop;) await new Promise((r) => setTimeout(r, 5));
     for (const text of lines) {
       for (const until = clock.ms() + speechMs(text); clock.ms() < until;) {
         if (line.over) throw new Error('hung up');

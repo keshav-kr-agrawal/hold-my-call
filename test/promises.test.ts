@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dueFrom, findPromises, readAnswer, readPromise } from '../src/brain/promises.js';
+import { dueFrom, findPromises, isVoicemail, readAnswer, readPromise } from '../src/brain/promises.js';
 import { asErrand, plainHandoffLine } from '../src/domain/words.js';
 import { sayDay } from '../src/domain/days.js';
 
@@ -88,4 +88,21 @@ it('turns however people write into a sentence a person can say', () => {
   expect(line('I need a refund.')).toBe('They would like to get a refund.');
   expect(asErrand('Can you please chase my refund?')).toBe('chase my refund');
   expect(asErrand('BT line fault report')).toBe('BT line fault report');
+});
+
+it('never marks a broken promise as kept', () => {
+  for (const [t, a] of [
+    ["I don't think it arrived", 'no'], ["It wasn't received", 'no'], ["It isn't sorted", 'no'], ["I don't believe it came", 'no'], ['It never came', 'no'], ['Not that I can see', 'no'],
+    ['No problem, go ahead', 'yes'], ['no worries, yes', 'yes'], ["I don't know", 'later'], ["I haven't checked", 'later'], ["I'm not sure", 'later'],
+  ] as const) expect([t, readAnswer(t)]).toEqual([t, a]);
+});
+it('tells a voicemail from a person', () => {
+  for (const t of ["Hi, you've reached Sam. Leave me a message after the beep.", "Sam can't come to the phone right now."]) expect(isVoicemail(t)).toBe(true);
+  for (const t of ['Hello?', 'Yes, go on.', 'What is this about?']) expect(isVoicemail(t)).toBe(false);
+});
+it('does not take prices, plans and refusals for promises', () => {
+  for (const t of ['The engineer will not be able to come this week.', 'Your new price will be $45 a month.', 'It will be forty five dollars a month.', 'I have put you on a 24 month plan.', 'We will give you three months free.', "We won't have it by Friday."]) expect([t, readPromise(t, said, LA)]).toEqual([t, null]);
+  for (const t of ['Your refund of $45 will arrive within a week.', 'It will not take longer than five days.', 'The new router will be with you in a month.']) expect([t, !!readPromise(t, said, LA)?.dated]).toEqual([t, true]);
+  const twice = [{ at: said, text: 'It will be done within 24 hours.' }, { at: new Date(said.getTime() + 90_000), text: 'So it will be done within 24 hours.' }];
+  expect(findPromises(twice, LA)).toHaveLength(1);
 });

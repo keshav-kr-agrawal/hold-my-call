@@ -14,12 +14,15 @@ const tools = (w: World) => {
     w.net.book[SHOP] = { answer: shop('Dana', says) };
     phone(customer());
     const e = await finished(w, (await ask(w, 'Chase the refund for my kettle, order number 4471, call 212 555 0123.')).id);
+    await w.until('the promise', async () => (await w.repo.promises(e.id)).length > 0);
     await clock.sleep(7_000); await w.sb.settle();
     return e;
   };
   const only = async (e: Errand) => { const all = await w.repo.promises(e.id); expect(all).toHaveLength(1); return all[0]!; };
   const isDue = async (id: string) => { await w.repo.askAgain(id, new Date(clock.ms() - 1000)); await w.sb.tick(); };
-  return { get, post, phone, promisedCall, only, isDue };
+  /** The day has passed. */
+  const passed = (id: string) => w.db.query(`update promises set due_at=$2 where id=$1`, [id, new Date(clock.ms() - 1000)]);
+  return { get, post, phone, promisedCall, only, isDue, passed };
 };
 
 /** A shop that says it will do something, then hangs up once the customer has answered. */
@@ -43,7 +46,7 @@ describe('holding a business to its word', () => {
     expect(p.askAt!.getTime()).toBeGreaterThan(p.dueAt.getTime());
     expect(w.net.texts.some((t) => /They promised something by \w+, \w+ \d+\. I will ring you/.test(t.body))).toBe(true);
     const page = await (await get(`/r/${e.token}`)).text();
-    expect(page).toContain('What they promised'); expect(page).toContain('It did not'); expect(page).toContain('Hear them say it');
+    expect(page).toContain('What they promised'); expect(page).toContain('It happened'); expect(page).not.toContain('It did not'); expect(page).toContain('Hear them say it');
 
     // Not due: nobody is rung.
     const you = phone(customer({ when: /good time\?/, say: 'Yes.' }, { when: /has it happened\?/i, say: "No, it hasn't." }, { when: /shall i ring them/i, say: 'Yes please.' }, { when: /dialling now/i, hangup: true }));
@@ -156,7 +159,7 @@ describe('holding a business to its word', () => {
     const e = await finished(w, (await ask(w, 'Chase the refund for my kettle, call 212 555 0123.')).id);
     await clock.sleep(7_000); await w.sb.settle();
     expect(await w.repo.promises(e.id)).toEqual([]);
-    expect(e.outcome).toBe('connected');
+    await w.until('their words', async () => (await w.repo.errand(e.id))!.outcome === 'connected');
   }), 60_000);
 
   it.concurrent('says when you were joined but not heard', () => withWorld({}, async (w) => {
@@ -164,6 +167,11 @@ describe('holding a business to its word', () => {
     w.net.book[USER] = { answer: new Actor([]) };
     const mute = await finished(w, (await ask(w, 'Chase the refund for my kettle, call 212 555 0123.')).id);
     expect(mute.outcome).toBe('not_heard');
+    // Their words turn up long after the report was written.
+    await clock.sleep(8_000); await w.sb.settle();
+    await w.sb.onTranscript(mute.id, { TranscriptionEvent: 'transcription-content', Track: 'outbound_track', TranscriptionData: JSON.stringify({ transcript: 'Yes, I am here.' }) });
+    await w.sb.settle();
+    expect((await w.repo.report(mute.id))!.outcome).toBe('connected');
   }), 60_000);
 
   it.concurrent('shows a judge the whole story from one dialled call', () => withWorld({ PRACTICE_CHECK_SECONDS: '45' }, async (w) => {

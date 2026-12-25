@@ -27,7 +27,7 @@ describe.concurrent('what people do', () => {
   }));
 
   it('goes back to waiting when it is transferred, and rings the user for the next person', () => withWorld({}, async (w) => {
-    w.net.book[USER] = { answer: user(), ringMs: 15_000 };
+    w.net.book[USER] = { answer: user(), ringMs: 22_000 }; // still ringing when the transfer comes
     w.net.book[SHOP] = { answer: new Business(async (b) => {
       await b.say(GREETING);
       await b.hears(/stay on the line/);

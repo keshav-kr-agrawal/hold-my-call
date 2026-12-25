@@ -44,7 +44,7 @@ const ASSETS: Record<string, [string, string]> = {
 
 export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain?: Brain }) {
   const { cfg, db, phone } = o;
-  const app = Fastify({ trustProxy: true, logger: { level: cfg.LOG_LEVEL, redact: ['req.headers.authorization'] }, logController: new LogController({ disableRequestLogging: true }) });
+  const app = Fastify({ trustProxy: (_addr: string, hop: number) => hop < 1, logger: { level: cfg.LOG_LEVEL, redact: ['req.headers.authorization'] }, logController: new LogController({ disableRequestLogging: true }) });
   const vault = new Vault(cfg.ENCRYPTION_KEY);
   const repo = new Repo(db, vault);
   const log = app.log as any;
@@ -170,6 +170,7 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
 
   /* ---------- public pages ---------- */
   const html = (reply: FastifyReply, body: string) => reply.type('text/html; charset=utf-8').header('cache-control', 'no-store').send(body);
+  const visitor = (req: FastifyRequest) => (cfg.FLY_APP_NAME && String(req.headers['fly-client-ip'] ?? '')) || req.ip;
   const attempts = new Map<string, { n: number; until: number }>();
   const tooMany = (key: string, max: number) => {
     const now = Date.now();
@@ -180,7 +181,7 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
   };
   app.post('/lookup', async (req, reply) => {
     const { code = '', last4 = '' } = (req.body ?? {}) as Form;
-    if (tooMany(`ip:${req.ip}`, 8) || tooMany('everyone', 200)) return html(reply.code(429), pages.landing(cfg, { notice: 'Too many tries. Wait ten minutes, then try again.' }));
+    if (tooMany(`ip:${visitor(req)}`, 8) || tooMany('everyone', 1000)) return html(reply.code(429), pages.landing(cfg, { notice: 'Too many tries. Wait ten minutes, then try again.' }));
     const digits = code.replace(/\D/g, '');
     const found = digits.length === 6 ? await repo.errandByCode(digits, last4.replace(/\D/g, '')) : null;
     if (!found) return html(reply.code(404), pages.landing(cfg, { notice: 'No report matches that code and phone. Check both and try again.' }));
@@ -196,7 +197,7 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
 
   app.get<{ Querystring: { edit?: string } }>('/', async (req, reply) => {
     const d = req.query.edit ? await repo.draftByToken(req.query.edit) : null;
-    return html(reply, pages.landing(cfg, d && !d.errandId ? { form: { values: { ...d.body, target: d.body.practice ? '' : showPhone(d.body.target), label: d.body.practice ? '' : d.body.label }, errors: {} } } : {}));
+    return html(reply, pages.landing(cfg, d && !d.errandId ? { form: { values: { ...d.body, target: d.body.practice ? '' : showPhone(d.body.target), label: d.body.practice ? '' : d.body.label }, errors: {}, edit: d.token } } : {}));
   });
   app.post('/start', async (req, reply) => {
     const f = (req.body ?? {}) as Form;
@@ -216,8 +217,10 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
       if (redact(typed[k]) !== typed[k] || /\d{13,}/.test(digits)) errors[k] = 'That looks like a card number. Take it out. I never pass those on.';
       else if (secret && /\d{3}/.test(digits)) errors[k] = `That looks like a ${secret}. Take it out, and give it yourself once you are connected.`;
     }
-    if (!Object.keys(errors).length && (tooMany(`start:${req.ip}`, 20) || tooMany('start:everyone', 600))) errors.need = 'Too many requests from here. Wait ten minutes, then try again.';
-    if (Object.keys(errors).length) return html(reply.code(422), pages.landing(cfg, { form: { values: typed, errors } }));
+    if (!Object.keys(errors).length && (tooMany(`start:${visitor(req)}`, 20) || tooMany('start:everyone', 600))) errors.need = 'Too many requests from here. Wait ten minutes, then try again.';
+    if (Object.keys(errors).length) return html(reply.code(422), pages.landing(cfg, { form: { values: typed, errors, edit: f.edit } }));
+    // A slip that was changed replaces the one before it, whose code must not start a call any more.
+    if (/^[\w-]{32}$/.test(f.edit ?? '')) await repo.dropDraft(f.edit!);
     const d = await repo.createDraft({ ...typed, target: target!, label: practice ? 'Northwind Broadband' : typed.label }, 30);
     return reply.redirect(`/start/${d.token}`, 303);
   });
@@ -245,7 +248,7 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
   app.post('/calls/clear', async (_req, reply) => { setMine(reply, []); return reply.redirect('/calls', 303); });
   app.get('/privacy', async (_req, reply) => html(reply, pages.privacy(cfg)));
   app.get('/terms', async (_req, reply) => html(reply, pages.terms(cfg)));
-  app.get('/robots.txt', async (_req, reply) => reply.type('text/plain').send(`User-agent: *\nDisallow: /r/\nDisallow: /start/\nDisallow: /console\nSitemap: ${cfg.PUBLIC_URL}/sitemap.xml\n`));
+  app.get('/robots.txt', async (_req, reply) => reply.type('text/plain').send(`User-agent: *\nDisallow: /r/\nDisallow: /s/\nDisallow: /start/\nDisallow: /console\nSitemap: ${cfg.PUBLIC_URL}/sitemap.xml\n`));
   app.get('/sitemap.xml', async (_req, reply) => reply.type('application/xml').send(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${['/', '/privacy', '/terms'].map((p) => `<url><loc>${pub(p)}</loc></url>`).join('')}</urlset>`));
 
   const load = async (e: Errand): Promise<pages.ReportData> => {
@@ -253,14 +256,41 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
     const brief = await repo.brief(e.briefId);
     const promises = await repo.promises(e.id);
     const chases: Record<string, string> = {};
-    for (const p of promises) if (p.chasedBy) chases[p.chasedBy] = (await repo.errand(p.chasedBy))!.token;
-    const trail = await Promise.all((await repo.trailBefore(e.id)).map(async (p) => ({ p, token: (await repo.errand(p.errandId))!.token })));
+    const quoted = new Set<string>();
+    for (const p of promises) if (p.chasedBy) {
+      const c = (await repo.errand(p.chasedBy))!;
+      if (c.code) chases[c.id] = c.token;
+      if (await sb.quoted(p)) quoted.add(p.id);
+    }
+    const trail = await Promise.all((await repo.trailBefore(e.id)).map(async (p) => ({ p, token: await repo.errand(p.errandId).then((x) => (x!.code ? x!.token : '')) })));
     return {
-      promises, trail, chases, errand: e,
+      promises, trail, chases, quoted, ringing: promises.find((p) => sb.isAsking(e.userId, p))?.id, shareUrl: pub(sharePath(e)), errand: e,
       soon: !!e.endedAt && clock.ms() - e.endedAt.getTime() < 300_000 && !trail.length && sb.hurries(brief) && promises.some((p) => p.dated && (p.status === 'waiting' || p.status === 'broken') && !p.chasedBy), brief, phone: user.phone, report: await repo.report(e.id), legs: await repo.legs(e.id), lines: await repo.transcript(e.id),
       menus: await repo.menuNodes(e.id), holds: await repo.holds(e.id), handoff: (await repo.handoffs(e.id)).at(-1) ?? null, zone: await zoneOf(user.phone), now: clock.ms(),
     };
   };
+  const sendTranscript = async (e: Errand, reply: FastifyReply) => reply.type('text/plain; charset=utf-8').header('content-disposition', 'attachment; filename="call-transcript.txt"').send(pages.transcriptText(await load(e)));
+  const playRecording = async (e: Errand, req: FastifyRequest<any>, reply: FastifyReply) => {
+    const leg = (await repo.legs(e.id)).find((l) => l.recordingSid && l.recordingUrl);
+    if (!leg) return reply.code(404).send('No recording');
+    const r = await phone.fetchRecording(leg.recordingSid!, req.headers.range);
+    if (!r.body || r.status >= 400) return reply.code(502).send('The recording is not available right now.');
+    return reply.code(r.status).headers({ ...r.headers, 'cache-control': 'private, no-store' }).send(Readable.fromWeb(r.body as any));
+  };
+  /** What "Share" gives out: the report to read and hear, without the buttons. The full link can call people and delete things. */
+  const sharePath = (e: Errand) => `/s/${e.id}.${vault.sign(`share:${e.id}`)}`;
+  const shared = async (key: string) => {
+    const [id = '', sig = ''] = key.split('.');
+    const e = vault.verify(`share:${id}`, sig) ? await repo.errand(id) : null;
+    return e?.code ? e : null;
+  };
+  app.get<{ Params: { key: string } }>('/s/:key', async (req, reply) => {
+    const e = await shared(req.params.key);
+    if (!e) return html(reply.code(404), pages.message(cfg, 'No report here', 'The link is incomplete, or the call was deleted.'));
+    return html(reply, pages.report({ ...(await load(e)), shared: sharePath(e) }, cfg));
+  });
+  app.get<{ Params: { key: string } }>('/s/:key/recording', async (req, reply) => { const e = await shared(req.params.key); return e ? playRecording(e, req, reply) : reply.code(404).send('No recording'); });
+  app.get<{ Params: { key: string } }>('/s/:key/transcript.txt', async (req, reply) => { const e = await shared(req.params.key); return e ? sendTranscript(e, reply) : reply.code(404).send('No transcript'); });
   type R = { Params: { token: string }; Querystring: { did?: string } };
   const withErrand = (fn: (e: Errand, req: FastifyRequest<R>, reply: FastifyReply) => Promise<unknown>) => async (req: FastifyRequest<R>, reply: FastifyReply) => {
     const e = await repo.errandByToken(req.params.token);
@@ -269,10 +299,13 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
   };
   const DID: Record<string, string> = {
     remind: 'I will text you about this tomorrow. I will not call them unless you ask.', keep: 'The recording will be kept.', stop: 'The call has been stopped.',
-    ringing: 'Your phone is about to ring.', notnow: 'I cannot ring you just now. Try again when your current call has ended.',
+    chasing: 'You said it did not happen, so I am calling them back.', early: 'They still have time. You can say it did not happen once the day has passed.', notnow: 'I cannot ring you just now. Try again when your current call has ended.',
     unsent: 'Your reminder is set, but text messages are turned off on this line, so note it down yourself too.',
   };
-  app.get<R>('/r/:token', withErrand(async (e, req, reply) => html(reply, pages.report(await load(e), cfg, req.query.did ? DID[req.query.did] : undefined, req.query.did === 'ringing'))));
+  app.get<R>('/r/:token', withErrand(async (e, req, reply) => {
+    if (!mine(req).includes(e.token)) remember(req, reply, e.token);
+    return html(reply, pages.report(await load(e), cfg, req.query.did ? DID[req.query.did] : undefined, req.query.did === 'ringing'));
+  }));
   const open = (d: pages.ReportData) => d.promises.some((p) => p.status === 'waiting' || (p.status === 'broken' && !p.chasedBy));
   app.get<R>('/r/:token/live', withErrand(async (e, req, reply) => {
     const d = await load(e);
@@ -281,7 +314,7 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
     // The summary and the recording land a little after the call ends, so keep looking for a while.
     return { html: pages.reportBody(d, cfg).s, title: /<title>([^<]*)/.exec(pages.report(d, cfg))![1]!.replace(/&#39;/g, "'").replace(/&amp;/g, '&'), done,
       // While your phone rings about a promise, wait for what you say. If it starts a call, the page goes there.
-      go: Object.values(d.chases)[0], settled: 'ring' in req.query || d.soon ? !open(d) : done && clock.ms() - e.endedAt!.getTime() > 45_000 };
+      go: Object.values(d.chases)[0] && `${Object.values(d.chases)[0]}?did=chasing`, settled: 'ring' in req.query || d.soon ? !open(d) : done && clock.ms() - e.endedAt!.getTime() > 45_000 };
   }));
   app.get<R>('/r/:token/delete', withErrand(async (e, _req, reply) => {
     if (!isOver(e.status)) return reply.redirect(`/r/${e.token}`, 303);
@@ -293,14 +326,9 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
     setMine(reply, mine(req).filter((t) => t !== e.token));
     return html(reply, pages.message(cfg, 'Deleted', 'The recording, the transcript and your request are gone.'));
   }));
-  app.get<R>('/r/:token/transcript.txt', withErrand(async (e, _req, reply) => reply.type('text/plain; charset=utf-8').header('content-disposition', 'attachment; filename="call-transcript.txt"').send(pages.transcriptText(await load(e)))));
-  app.get<R>('/r/:token/recording', withErrand(async (e, req, reply) => {
-    const leg = (await repo.legs(e.id)).find((l) => l.recordingSid && l.recordingUrl);
-    if (!leg) return reply.code(404).send('No recording');
-    const r = await phone.fetchRecording(leg.recordingSid!, req.headers.range);
-    if (!r.body || r.status >= 400) return reply.code(502).send('The recording is not available right now.');
-    return reply.code(r.status).headers({ ...r.headers, 'cache-control': 'private, no-store' }).send(Readable.fromWeb(r.body as any));
-  }));
+  app.get<R>('/r/:token/transcript.txt', withErrand((e, _req, reply) => sendTranscript(e, reply)));
+  app.get<R>('/r/:token/recording', withErrand(playRecording));
+
   const labelOf = (b: { targetLabel: string; target: string }) => (b.targetLabel === UNNAMED ? showPhone(b.target) : b.targetLabel);
   app.get<R>('/r/:token/again', withErrand(async (e, _req, reply) => {
     if (!isOver(e.status)) return reply.redirect(`/r/${e.token}`, 303);
@@ -309,28 +337,32 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
   }));
   /** A promise belongs to one report, and only that report's link can touch it. */
   type P = { Params: { token: string; id: string; what: string } };
+  const early = (p: Promised, b: { target: string }) => p.dated && p.dueAt.getTime() > clock.ms() && b.target !== cfg.MOCK_NUMBER;
   const withPromise = (fn: (p: Promised, e: Errand, req: FastifyRequest<P>, reply: FastifyReply) => Promise<unknown>) => withErrand(async (e, req, reply) => {
     const p = await repo.promise((req.params as unknown as P['Params']).id);
     if (!p || p.errandId !== e.id) return reply.redirect(`/r/${e.token}`, 303);
     return fn(p, e, req as unknown as FastifyRequest<P>, reply);
   });
   app.get<R>('/r/:token/promise/:id/chase', withPromise(async (p, e, _req, reply) => {
-    if (p.chasedBy) return reply.redirect(`/r/${e.token}`, 303);
+    if (await sb.quoted(p) || early(p, await repo.brief(e.briefId))) return reply.redirect(`/r/${e.token}`, 303);
     return html(reply, pages.confirmCall(cfg, { token: e.token, action: `/r/${e.token}/promise/${p.id}/chase`, label: labelOf(await repo.brief(e.briefId)), line: (await sb.chaseLine(p)).line }));
   }));
   app.post<R>('/r/:token/promise/:id/:what', withPromise(async (p, e, req, reply) => {
     const what = req.params.what;
     const back = (did = '') => reply.redirect(`/r/${e.token}${did && `?did=${did}`}`, 303);
     if (what === 'chase') {
+      if (early(p, await repo.brief(e.briefId))) return back('early');
       const { errand, verdict } = await sb.chase(p.id, 'user');
       if (!verdict.ok || !errand) return html(reply.code(409), pages.report(await load(e), cfg, verdict.ok ? undefined : verdict.say));
       remember(req, reply, errand.token);
       return reply.redirect(`/r/${errand.token}`, 303);
     }
     if (p.chasedBy) return back();
+    // Nobody has broken a promise before its day.
+    if (what === 'broken' && early(p, await repo.brief(e.briefId))) return back('early');
     if (what === 'ask' && (await repo.brief(e.briefId)).target === cfg.MOCK_NUMBER) return back((await sb.checkOn(p.id)) ? 'ringing' : 'notnow');
     if (what === 'kept' || what === 'broken' || what === 'dropped' || what === 'waiting') {
-      await repo.settlePromise(p.id, what);
+      if (what === 'waiting') await repo.reopenPromise(p.id, cfg.CHECK_BACK); else await repo.settlePromise(p.id, what);
       await repo.audit('user', `promise.${what}`, 'promise', p.id);
     }
     return back();
@@ -339,6 +371,12 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
     const brief = await repo.brief(e.briefId);
     const v = await sb.check(e.userId, brief.target);
     if (!v.ok) return html(reply.code(409), pages.report(await load(e), cfg, v.say));
+    // If this was a call back that reached nobody, the next one is still about that promise.
+    const behind = await repo.promiseBehind(e.id);
+    if (behind && !(await sb.quoted(behind))) {
+      const { errand } = await sb.chase(behind.id, 'user');
+      if (errand) { remember(req, reply, errand.token); return reply.redirect(`/r/${errand.token}`, 303); }
+    }
     const { errand } = await sb.submit(brief, 'user');
     remember(req, reply, errand.token);
     return reply.redirect(`/r/${errand.token}`, 303);
@@ -379,7 +417,7 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
       const [user = '', ...rest] = scheme === 'Basic' ? Buffer.from(value ?? '', 'base64').toString().split(':') : [];
       const good = safeEqual(user, cfg.CONSOLE_USER) && safeEqual(rest.join(':'), cfg.CONSOLE_PASSWORD);
       if (!good) {
-        if (value && tooMany(`console:${req.ip}`, 20)) return reply.code(429).send('Too many tries. Wait ten minutes.');
+        if (value && tooMany(`console:${visitor(req)}`, 20)) return reply.code(429).send('Too many tries. Wait ten minutes.');
         return reply.code(401).header('www-authenticate', 'Basic realm="Hold My Call console", charset="UTF-8"').send('Sign in to continue.');
       }
       // The browser attaches the password by itself, so make sure the form was ours.

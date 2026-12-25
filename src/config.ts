@@ -65,6 +65,8 @@ const schema = z.object({
   /** Named on the privacy and terms pages. */
   OPERATOR_NAME: z.string().optional(),
   CONTACT_EMAIL: z.email().optional(),
+  /** Set by Fly.io itself. Only there can its header with the visitor's address be believed. */
+  FLY_APP_NAME: z.string().optional(),
   LOG_LEVEL: z.string().default('info'),
 });
 

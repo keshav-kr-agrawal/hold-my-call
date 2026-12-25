@@ -1,3 +1,4 @@
+import { breaksRule, mayTell } from './rules.js';
 import type { Brief } from './types.js';
 
 const swap = (text: string, map: Record<string, string>): string =>
@@ -63,7 +64,10 @@ export function brokenPromiseLine(p: { who: string | null; day: string; quote: s
 }
 
 /** The default sentence given to a representative when no model wrote a better one. */
-export function plainHandoffLine(b: Pick<Brief, 'need' | 'preferredOutcome'>): string {
-  const wants = `They would like to ${toThem(asErrand(b.need))}`;
-  return `${wants}${b.preferredOutcome ? `, and to ask about ${toThem(b.preferredOutcome).replace(/^(?:the|a)\s+/i, 'the ')}` : ''}.`;
+export function plainHandoffLine(b: Pick<Brief, 'need' | 'preferredOutcome'> & { forbidden?: string[] }): string {
+  const rules = b.forbidden ?? [];
+  const need = mayTell(b.need, rules);
+  const about = b.preferredOutcome && !breaksRule(b.preferredOutcome, rules) ? b.preferredOutcome : null;
+  const wants = need ? `They would like to ${toThem(asErrand(need))}` : 'They would like to talk to you about their account';
+  return `${wants}${about ? `, and to ask about ${toThem(about).replace(/^(?:the|a)\s+/i, 'the ')}` : ''}.`;
 }

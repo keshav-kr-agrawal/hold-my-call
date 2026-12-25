@@ -78,6 +78,7 @@ export class Repo {
     return r ? this.toDraft(r) : null;
   }
   async draftByToken(token: string): Promise<Draft | null> { const [r] = await this.db.query(`select * from drafts where token=$1`, [token]); return r ? this.toDraft(r) : null; }
+  async dropDraft(token: string) { await this.db.query(`delete from drafts where token=$1 and errand_id is null`, [token]); }
   async draftBecame(id: string, errandId: string) { await this.db.query(`update drafts set errand_id=$2 where id=$1`, [id, errandId]); }
 
   /* errands */
@@ -125,7 +126,7 @@ export class Repo {
   async countAttempt(id: string) { await this.db.query(`update errands set attempts=attempts+1 where id=$1`, [id]); }
   async patchRuntime(id: string, p: Partial<Runtime>) { await this.db.query(`update errands set runtime = runtime || $2::jsonb where id=$1`, [id, JSON.stringify(p)]); }
   async metric(id: string, name: string, ms: number) { await this.db.query(`update errands set metrics = metrics || $2::jsonb where id=$1`, [id, JSON.stringify({ [name]: Math.round(ms) })]); }
-  async setReference(id: string, ref: string) { await this.db.query(`update errands set reference_number=$2 where id=$1`, [id, ref]); }
+  async setReference(id: string, ref: string) { await this.db.query(`update errands set reference_number=$2 where id=$1 and report_code<>''`, [id, ref]); }
   async dispute(id: string) { await this.db.query(`update errands set disputed_at=coalesce(disputed_at,$2) where id=$1`, [id, clock.now()]); }
 
   /* legs */
@@ -152,7 +153,8 @@ export class Repo {
     for (const p of said) {
       await this.db.query(
         `insert into promises(id,errand_id,quote,who,said_at,due_at,dated,ask_at) select $1,$2,$3,$4,$5,$6,$7,$8
-         where not exists (select 1 from promises where errand_id=$2 and (due_at=$6 or (dated=false and $7=false))) on conflict do nothing`,
+         where not exists (select 1 from promises where errand_id=$2 and (due_at=$6 or (dated=false and $7=false)))
+           and exists (select 1 from errands where id=$2 and report_code<>'') on conflict do nothing`,
         [randomUUID(), errandId, p.quote, p.who, p.at, p.due, p.dated, askThem ? new Date(p.due.getTime() + 60_000) : null]);
     }
   }
@@ -170,11 +172,13 @@ export class Repo {
     for (let p = await this.promiseBehind(errandId); p && trail.length < 20; p = await this.promiseBehind(p.errandId)) trail.unshift(p);
     return trail;
   }
-  /** Claims promises that are due, so two processes never ring about the same one. */
-  async takeDuePromises() { return (await this.db.query(`update promises set ask_at=null where status='waiting' and ask_at<=$1 returning *`, [clock.now()])).map(toPromise); }
+  /** Claims promises that are due for ten minutes, so nothing rings twice and a crash before the call loses nothing. */
+  async takeDuePromises() { return (await this.db.query(`update promises set ask_at=$2 where status='waiting' and ask_at<=$1 returning *`, [clock.now(), new Date(clock.ms() + 600_000)])).map(toPromise); }
   async askAgain(id: string, at: Date | null) { await this.db.query(`update promises set ask_at=$2 where id=$1 and status='waiting'`, [id, at]); }
   async asked(id: string, callSid: string) { await this.db.query(`update promises set asks=asks+1, call_sid=$2 where id=$1`, [id, callSid]); }
-  async settlePromise(id: string, status: Promised['status']) { await this.db.query(`update promises set status=$2, ask_at=null where id=$1`, [id, status]); }
+  async settlePromise(id: string, status: Exclude<Promised['status'], 'waiting'>) { await this.db.query(`update promises set status=$2, ask_at=null where id=$1`, [id, status]); }
+  /** Takes back an answer. The call on the day comes back with it, if the day is still ahead. */
+  async reopenPromise(id: string, askThem: boolean) { await this.db.query(`update promises set status='waiting', ask_at=case when $2 and asks=0 and due_at>$3 then due_at + interval '1 minute' end where id=$1 and status<>'waiting'`, [id, askThem, clock.now()]); }
   /** Ties the broken promise to the call that quotes it. */
   async startChase(id: string, errandId: string) { await this.db.query(`update promises set status='broken', ask_at=null, chased_by=$2 where id=$1`, [id, errandId]); }
   async wordKept() {
@@ -247,7 +251,7 @@ export class Repo {
   async saveReport(r: { errandId: string; summary: string; menuPath: object[]; holdSeconds: number; outcome: Outcome; reference: string | null; recordingUrl: string | null; transcriptUrl: string | null }) {
     await this.db.query(
       `insert into reports(id,errand_id,summary,menu_path,hold_seconds,outcome,reference_number,recording_url,transcript_url,created_at)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+       select $1::uuid,$2::uuid,$3,$4::jsonb,$5::int,$6,$7,$8,$9,$10::timestamptz where exists (select 1 from errands where id=$2::uuid and report_code<>'')
        on conflict (errand_id) do update set summary=excluded.summary, menu_path=excluded.menu_path, hold_seconds=excluded.hold_seconds,
          outcome=excluded.outcome, reference_number=excluded.reference_number, recording_url=excluded.recording_url`,
       [randomUUID(), r.errandId, r.summary, JSON.stringify(r.menuPath), Math.round(r.holdSeconds), r.outcome, r.reference, r.recordingUrl, r.transcriptUrl, clock.now()]);
