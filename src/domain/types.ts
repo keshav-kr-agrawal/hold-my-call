@@ -23,13 +23,28 @@ export interface Brief {
   confirmedAt: Date | null;
 }
 
+/** What someone wrote on the website. Nothing is dialled until they call in from their own phone. */
+export interface DraftBody {
+  practice: boolean; target: string; label: string; need: string; avoid: string; name: string; account: string;
+}
+export interface Draft { id: string; code: string; token: string; body: DraftBody; expiresAt: Date; errandId: string | null }
+
+/** Something the business said it would do, and whether it did. */
+export interface Promised {
+  id: string; errandId: string; quote: string; who: string | null; saidAt: Date; dueAt: Date;
+  /** False when they gave no date. */
+  dated: boolean;
+  status: 'waiting' | 'kept' | 'broken' | 'dropped';
+  askAt: Date | null; asks: number; callSid: string | null; chasedBy: string | null;
+}
+
 export type Status =
   | 'queued' | 'dialing' | 'in_menu' | 'on_hold' | 'human_detected'
   | 'bridging' | 'connected' | 'completed' | 'failed' | 'abandoned';
 
 export type Outcome =
   | 'connected' | 'no_human' | 'wrong_department' | 'authentication_required' | 'abandoned'
-  | 'user_unavailable' | 'hold_limit' | 'closed' | 'voicemail' | 'menu_failed' | 'line_dropped'
+  | 'user_unavailable' | 'not_heard' | 'hold_limit' | 'closed' | 'voicemail' | 'menu_failed' | 'line_dropped'
   | 'no_answer' | 'refused_by_business' | 'not_allowed' | 'outside_hours' | 'spend_cap' | 'error';
 
 export interface Runtime {
@@ -45,6 +60,7 @@ export interface Runtime {
   recordingRefused?: boolean;
   /** Between people: the next one has not been told yet. */
   recordingPaused?: boolean;
+  recordingPausedAt?: string;
   userCallSid?: string;
   targetCallSid?: string;
   handoffId?: string;
@@ -64,6 +80,8 @@ export interface Leg {
   from: string; to: string; direction: 'inbound' | 'outbound';
   startedAt: Date; answeredAt: Date | null; endedAt: Date | null; status: string;
   recordingSid: string | null; recordingUrl: string | null;
+  /** Second zero of the audio. */
+  recordingStartedAt: Date | null;
 }
 
 export interface MenuOption { digit: string; label: string }

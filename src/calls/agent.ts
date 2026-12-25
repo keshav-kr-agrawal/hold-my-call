@@ -3,11 +3,11 @@ import { TIMING } from '../config.js';
 import { Timers, clock } from '../clock.js';
 import { Relay, type Setup } from '../telephony/relay.js';
 import { REP, businessName, findReference, identifierAsked, listen, plain, similar, type Heard } from '../brain/listen.js';
-import { chooseByRules, chooseFallback, recall, spokenAnswer, type Choice, type LearnedNode } from '../brain/menu.js';
+import { LEADS_NOWHERE, chooseByRules, chooseFallback, recall, spokenAnswer, type Choice, type LearnedNode } from '../brain/menu.js';
 import { safeToSay } from '../brain/llm.js';
 import { secretIn } from '../domain/secrets.js';
 import { findPhone, sayCode, showPhone } from '../domain/phone.js';
-import { minutes, plainHandoffLine } from '../domain/words.js';
+import { minutes, plainHandoffLine, speechMs } from '../domain/words.js';
 import { mayRecord } from '../domain/policy.js';
 import { isOver } from '../domain/state.js';
 import { UNNAMED } from '../domain/types.js';
@@ -139,7 +139,7 @@ export class AgentSession {
 
   private async menuHeard(text: string, h: Heard) {
     // The tail of the menu we just answered is still coming through speech recognition.
-    if (clock.ms() - this.lastPressAt < 1_200) return;
+    if (clock.ms() - this.lastPressAt < 1_200 || (!this.menu && this.isTail(h.options))) return;
     this.probing = false;
     if (this.status !== 'in_menu') { await this.move('in_menu'); await this.repo.closeHold(this.legId); }
     this.menu ??= { text: '', options: [] };
@@ -148,6 +148,18 @@ export class AgentSession {
     this.timers.clear('quiet');
     if (recall(this.menu.text, this.learned, this.triedOn(this.menu.text))) return this.decide();
     this.waitForMenuEnd();
+  }
+
+  /**
+   * We press as soon as the right option is clear, and some systems go on reading the menu out.
+   * Those late options are not a new menu, and answering them could throw us out of the queue.
+   */
+  private isTail(options: MenuOption[]) {
+    if (clock.ms() - this.lastPressAt > 15_000) return false;
+    const last = this.rt.steps?.at(-1);
+    const known = this.learned.find((n) => last && n.digit === last.digit && n.label === last.label);
+    const [, after = ''] = known ? plain(known.transcript).split(plain(known.label)) : [];
+    return options.every((o) => LEADS_NOWHERE.test(o.label) || (after !== '' && after.includes(plain(o.label))));
   }
 
   private waitForMenuEnd() {
@@ -244,9 +256,16 @@ export class AgentSession {
   private async announcement(text: string, h: Heard) {
     this.probing = false;
     this.timers.clear('probe');
-    if (this.menu) { this.menu.text += ` ${text}`; return; }
+    const held = /\b(please hold|hold the line|continue to hold|remain on|next available|important to us|in the order|connecting you|all (?:of )?our|thank you for (?:holding|waiting|your patience))\b/i.test(text);
+    if (this.menu) {
+      const sure = (chooseByRules(this.menu.options, this.brief, this.triedOn(this.menu.text))?.confidence ?? 0) >= SURE;
+      // Told to hold, with no option worth pressing: holding is the way to a person.
+      if (held && !sure) { this.timers.clear('menu'); return this.startHold('announcement'); }
+      this.menu.text += ` ${text}`;
+      return;
+    }
     if (this.status === 'on_hold') return this.noteHold(h.kind === 'survey' ? 'survey' : 'announcement', h.human);
-    if (/\b(please hold|hold the line|continue to hold|remain on|next available|important to us|in the order|connecting you|all (?:of )?our|thank you for (?:holding|waiting|your patience))\b/i.test(text)) return this.startHold('announcement');
+    if (held) return this.startHold('announcement');
     if (this.status === 'dialing') await this.move('in_menu');
     this.timers.set('quiet', TIMING.menuSilence, () => this.run(this.startHold('unknown')));
   }
@@ -313,7 +332,11 @@ export class AgentSession {
 
     // Ring the user while we are still introducing ourselves. This overlap is what keeps the wait short.
     const detected = clock.ms();
-    const ringing = this.ringUser().then(() => this.repo.metric(this.errandId, 'human_to_bridge_ms', clock.ms() - detected));
+    // Quoting a broken promise takes longer to say, so ring later: picking up to silence is worse than picking up on time.
+    const line = (await this.repo.brief(this.brief.id)).handoffLine;
+    const late = line && speechMs(line) > 10_000 && !REP.refusesAssistants.test(text) ? speechMs(line) - 3_000 : 0;
+    if (late) this.timers.set('ring', late, () => { if (this.status === 'human_detected') this.run(this.ringUser()); });
+    const ringing = late ? Promise.resolve() : this.ringUser().then(() => this.repo.metric(this.errandId, 'human_to_bridge_ms', clock.ms() - detected));
     if (REP.refusesAssistants.test(text)) { await ringing; return this.representative(text); }
     await this.introduce(alreadyDisclosed);
     await ringing;

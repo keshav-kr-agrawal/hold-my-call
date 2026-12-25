@@ -4,8 +4,9 @@ import { clock } from '../clock.js';
 import { newCode, newToken, sha256, type Vault } from '../crypto.js';
 import { redact } from '../domain/secrets.js';
 import { BadTransition, canMove, finalStatus, isOver } from '../domain/state.js';
-import type { Brief, Errand, HoldKind, Intent, Leg, MenuOption, Outcome, Runtime, Speaker, Status, User } from '../domain/types.js';
+import type { Brief, Draft, DraftBody, Errand, HoldKind, Intent, Leg, MenuOption, Outcome, Promised, Runtime, Speaker, Status, User } from '../domain/types.js';
 import type { Choice, LearnedNode } from '../brain/menu.js';
+import type { Said } from '../brain/promises.js';
 
 const OPEN = `status not in ('completed','failed','abandoned')`;
 const num = (v: unknown) => Number(v ?? 0);
@@ -18,7 +19,12 @@ const toErrand = (r: any): Errand => ({
 });
 const toLeg = (r: any): Leg => ({
   id: r.id, errandId: r.errand_id, role: r.role, callSid: r.call_sid, from: r.from_e164, to: r.to_e164, direction: r.direction,
-  startedAt: r.started_at, answeredAt: r.answered_at, endedAt: r.ended_at, status: r.status, recordingSid: r.recording_sid, recordingUrl: r.recording_url,
+  startedAt: r.started_at, answeredAt: r.answered_at, endedAt: r.ended_at, status: r.status, recordingSid: r.recording_sid, recordingUrl: r.recording_url, recordingStartedAt: r.recording_started_at,
+});
+
+const toPromise = (r: any): Promised => ({
+  id: r.id, errandId: r.errand_id, quote: r.quote, who: r.who, saidAt: r.said_at, dueAt: r.due_at, dated: r.dated,
+  status: r.status, askAt: r.ask_at, asks: r.asks, callSid: r.call_sid, chasedBy: r.chased_by,
 });
 
 export class Repo {
@@ -52,11 +58,27 @@ export class Repo {
   }
   async brief(id: string) { return this.toBrief((await this.db.query(`select * from briefs where id=$1`, [id]))[0]); }
   async lastBrief(userId: string): Promise<Brief | null> {
-    const [r] = await this.db.query(`select * from briefs where user_id=$1 and confirmed_at is not null order by created_at desc limit 1`, [userId]);
+    const [r] = await this.db.query(`select * from briefs where user_id=$1 and confirmed_at is not null and need<>'' order by created_at desc limit 1`, [userId]);
     return r ? this.toBrief(r) : null;
   }
   async nameTarget(briefId: string, label: string) { await this.db.query(`update briefs set target_label=$2 where id=$1`, [briefId, label]); }
   async setHandoffLine(briefId: string, line: string) { await this.db.query(`update briefs set handoff_line=$2 where id=$1`, [briefId, line]); }
+
+  /* drafts from the website */
+  private toDraft = (r: any): Draft => ({ id: r.id, code: r.code, token: r.token, body: JSON.parse(this.vault.decrypt(r.body)), expiresAt: r.expires_at, errandId: r.errand_id });
+  async createDraft(body: DraftBody, minutes: number): Promise<Draft> {
+    let code = newCode();
+    while (await this.draftByCode(code)) code = newCode();
+    const [r] = await this.db.query(`insert into drafts(id,code,token,body,created_at,expires_at) values ($1,$2,$3,$4,$5,$6) returning *`,
+      [randomUUID(), code, newToken(), this.vault.encrypt(JSON.stringify(body)), clock.now(), new Date(clock.ms() + minutes * 60_000)]);
+    return this.toDraft(r);
+  }
+  async draftByCode(code: string): Promise<Draft | null> {
+    const [r] = await this.db.query(`select * from drafts where code=$1 and expires_at>$2 and errand_id is null`, [code, clock.now()]);
+    return r ? this.toDraft(r) : null;
+  }
+  async draftByToken(token: string): Promise<Draft | null> { const [r] = await this.db.query(`select * from drafts where token=$1`, [token]); return r ? this.toDraft(r) : null; }
+  async draftBecame(id: string, errandId: string) { await this.db.query(`update drafts set errand_id=$2 where id=$1`, [id, errandId]); }
 
   /* errands */
   async createErrand(b: Brief): Promise<Errand> {
@@ -122,6 +144,45 @@ export class Repo {
     return (await this.db.query(`update call_legs set status=$2, ended_at=$3 where call_sid=$1 and ended_at is null returning id`, [callSid, status, clock.now()])).length > 0;
   }
   async setRecording(callSid: string, sid: string | null, url: string | null) { await this.db.query(`update call_legs set recording_sid=$2, recording_url=$3 where call_sid=$1`, [callSid, sid, url]); }
+
+  async recordingBegan(callSid: string, at: Date) { await this.db.query(`update call_legs set recording_started_at=$2 where call_sid=$1`, [callSid, at]); }
+
+  /* promises */
+  async addPromises(errandId: string, said: Said[], askThem: boolean) {
+    for (const p of said) {
+      await this.db.query(
+        `insert into promises(id,errand_id,quote,who,said_at,due_at,dated,ask_at) select $1,$2,$3,$4,$5,$6,$7,$8
+         where not exists (select 1 from promises where errand_id=$2 and (due_at=$6 or (dated=false and $7=false))) on conflict do nothing`,
+        [randomUUID(), errandId, p.quote, p.who, p.at, p.due, p.dated, askThem ? new Date(p.due.getTime() + 60_000) : null]);
+    }
+  }
+  async promise(id: string): Promise<Promised | null> {
+    if (!/^[0-9a-f-]{36}$/.test(id)) return null;
+    const [r] = await this.db.query(`select * from promises where id=$1`, [id]);
+    return r ? toPromise(r) : null;
+  }
+  async promises(errandId: string) { return (await this.db.query(`select * from promises where errand_id=$1 order by said_at`, [errandId])).map(toPromise); }
+  /** The promise that made this call necessary. */
+  async promiseBehind(errandId: string) { const [r] = await this.db.query(`select * from promises where chased_by=$1`, [errandId]); return r ? toPromise(r) : null; }
+  /** Everything they said before this call about the same matter, oldest first. */
+  async trailBefore(errandId: string): Promise<Promised[]> {
+    const trail: Promised[] = [];
+    for (let p = await this.promiseBehind(errandId); p && trail.length < 20; p = await this.promiseBehind(p.errandId)) trail.unshift(p);
+    return trail;
+  }
+  /** Claims promises that are due, so two processes never ring about the same one. */
+  async takeDuePromises() { return (await this.db.query(`update promises set ask_at=null where status='waiting' and ask_at<=$1 returning *`, [clock.now()])).map(toPromise); }
+  async askAgain(id: string, at: Date | null) { await this.db.query(`update promises set ask_at=$2 where id=$1 and status='waiting'`, [id, at]); }
+  async asked(id: string, callSid: string) { await this.db.query(`update promises set asks=asks+1, call_sid=$2 where id=$1`, [id, callSid]); }
+  async settlePromise(id: string, status: Promised['status']) { await this.db.query(`update promises set status=$2, ask_at=null where id=$1`, [id, status]); }
+  /** Ties the broken promise to the call that quotes it. */
+  async startChase(id: string, errandId: string) { await this.db.query(`update promises set status='broken', ask_at=null, chased_by=$2 where id=$1`, [id, errandId]); }
+  async wordKept() {
+    return this.db.query<{ number: string; label: string; kept: number; broken: number; waiting: number }>(
+      `select b.target_number_e164 as number, max(b.target_label) as label, count(*) filter (where p.status='kept')::int as kept,
+              count(*) filter (where p.status='broken')::int as broken, count(*) filter (where p.status='waiting')::int as waiting
+       from promises p join errands e on e.id=p.errand_id join briefs b on b.id=e.brief_id group by 1 order by 4 desc, 3 desc limit 50`);
+  }
 
   /* menus */
   async addMenuNode(n: { errandId: string; target: string; intent: Intent; transcript: string; options: MenuOption[]; choice: Choice; callSid: string }) {
@@ -202,6 +263,22 @@ export class Repo {
   async unblock(number: string) { await this.db.query(`delete from blocklist where number_e164=$1`, [number]); }
   async blocked(number: string): Promise<string | null> { return (await this.db.query(`select reason from blocklist where number_e164=$1`, [number]))[0]?.reason ?? null; }
   async blocklist() { return this.db.query(`select * from blocklist order by created_at desc`); }
+  async searchErrands(o: { q: string; show: 'all' | 'connected' | 'missed'; limit: number; offset: number }) {
+    const text = o.q.trim();
+    const digits = text.replace(/\D/g, '');
+    return this.db.query(
+      `select e.id, e.report_token as token, e.status, e.outcome_code as outcome, e.created_at, e.spend_cents::float as cents, e.reference_number as reference, e.attempts,
+              b.target_label as label, b.target_number_e164 as number, b.need, coalesce(r.hold_seconds,0) as hold
+       from errands e join briefs b on b.id=e.brief_id left join reports r on r.errand_id=e.id
+       where ($1='' or b.target_label ilike '%'||$1||'%' or e.reference_number ilike $1||'%' or ($2<>'' and b.target_number_e164 like '%'||$2||'%'))
+         and ($3='all' or ($3='connected' and e.outcome_code in ('connected','not_heard','wrong_department','authentication_required'))
+              or ($3='missed' and e.ended_at is not null and e.outcome_code not in ('connected','not_heard','wrong_department','authentication_required')))
+       order by e.created_at desc limit $4 offset $5`,
+      [text.replace(/[%_\\]/g, '\\$&'), digits.length >= 4 ? digits : '', o.show, o.limit, o.offset]);
+  }
+  async outcomesSince(since: Date) {
+    return this.db.query<{ outcome: Outcome; count: number }>(`select outcome_code as outcome, count(*)::int as count from errands where created_at>=$1 and outcome_code is not null group by 1 order by 2 desc`, [since]);
+  }
   async failuresByNumber() {
     return this.db.query(
       `select b.target_number_e164 as number, max(b.target_label) as label, e.outcome_code as outcome, count(*)::int as count, max(e.ended_at) as last
@@ -221,11 +298,29 @@ export class Repo {
       `select l.call_sid, l.recording_sid from call_legs l join errands e on e.id=l.errand_id
        where l.recording_sid is not null and e.disputed_at is null and e.status in ('completed','failed','abandoned') and e.ended_at<$1 limit 50`, [before]);
   }
+  /** The caller asked for this call to be forgotten. What it cost and how it ended stay, without anything that says who or why. */
+  async erase(errandId: string) {
+    const q = (sql: string) => this.db.query(sql, [errandId]);
+    await q(`update errands set disputed_at=null, reference_number=null, outcome_note=null, runtime='{}', report_token=gen_random_uuid()::text, report_code='' where id=$1`);
+    await q(`update call_legs set recording_sid=null, recording_url=null where errand_id=$1`);
+    await q(`delete from transcript_lines where errand_id=$1`);
+    await q(`delete from reports where errand_id=$1`);
+    await q(`delete from reminders where errand_id=$1`);
+    await q(`delete from promises where errand_id=$1`);
+    await q(`update promises set chased_by=null where chased_by=$1`);
+    await q(`delete from drafts where errand_id=$1`);
+    await q(`update handoffs set first_words='', callback_number_taken=null where errand_id=$1`);
+    // "Call them again" shares one brief between errands, so it goes with the last of them.
+    await q(`update briefs b set need='', account_identifiers=null, forbidden_actions='[]', preferred_outcome=null, notes=null, handoff_line=null
+             from errands e where e.id=$1 and b.id=e.brief_id and not exists (select 1 from errands o where o.brief_id=b.id and o.id<>$1 and o.report_code<>'')`);
+  }
+
   /** Identifiers and what was said go on the same schedule as the audio. The outcome and the ledger stay. */
   async forget(before: Date) {
     await this.db.query(`update briefs b set account_identifiers=null where account_identifiers is not null and not exists (
       select 1 from errands e where e.brief_id=b.id and (e.disputed_at is not null or e.status not in ('completed','failed','abandoned') or e.ended_at>=$1)) and b.created_at<$1`, [before]);
     await this.db.query(`delete from transcript_lines t using errands e where e.id=t.errand_id and e.disputed_at is null and e.status in ('completed','failed','abandoned') and e.ended_at<$1`, [before]);
+    await this.db.query(`delete from drafts where expires_at<$1`, [new Date(clock.ms() - 86_400_000)]);
   }
 }
 export { isOver };

@@ -12,6 +12,8 @@ export const clock = {
     realStart = Date.now();
     scale = next;
   },
+  /** Jumps ahead. For the simulator, where nobody waits five working days. */
+  skip(ms: number) { virtualStart += ms; },
   ms: (): number => virtualStart + (Date.now() - realStart) * scale,
   now: (): Date => new Date(clock.ms()),
   after(ms: number, fn: () => void): NodeJS.Timeout {

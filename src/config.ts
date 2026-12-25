@@ -49,6 +49,10 @@ const schema = z.object({
   RECORDING_OFF_PREFIXES: list,
   RETENTION_DAYS: z.coerce.number().default(30),
   SMS: bool(true),
+  /** Ring people on the day something was promised to them, to ask whether it happened. */
+  CHECK_BACK: bool(true),
+  /** On the practice line the day comes this many seconds after the call, so one try shows everything. 0 waits for the real day. */
+  PRACTICE_CHECK_SECONDS: z.coerce.number().min(0).default(45),
   /** Fork the hold audio to tell music from silence. See docs/ARCHITECTURE.md before enabling. */
   HOLD_AUDIO: bool(false),
 
@@ -58,6 +62,9 @@ const schema = z.object({
   MOCK_HOLD_SECONDS: z.coerce.number().default(75),
   /** Set to a real phone and the practice line rings it instead of the simulated representative. */
   MOCK_REP_NUMBER: e164.optional(),
+  /** Named on the privacy and terms pages. */
+  OPERATOR_NAME: z.string().optional(),
+  CONTACT_EMAIL: z.email().optional(),
   LOG_LEVEL: z.string().default('info'),
 });
 

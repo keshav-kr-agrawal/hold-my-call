@@ -24,6 +24,9 @@ const FILLER = new Set('a an the to for of and or with my your their our i me yo
 const PERSON = /\b(representative|agent|operator|advisor|adviser|someone|team member|person|customer (?:service|care|support)|all other|anything else|something else|other (?:enquiries|questions|options)|not listed)\b/i;
 const DEAD_END = /\b(repeat|again|main menu|previous menu|go back|return to|new customers?|sales|upgrade|survey|español|spanish|hindi|website|address|opening hours|directions|fax)\b/i;
 
+/** Options that only go back over the same ground. */
+export const LEADS_NOWHERE = /\b(repeat|again|main menu|previous|go back|return to)\b/i;
+
 export interface Choice {
   digit: string; label: string; confidence: number;
   by: 'rules' | 'model' | 'learned' | 'fallback';

@@ -6,13 +6,15 @@ import type { Repo } from '../db/repo.js';
 import type { Telephony } from '../telephony/types.js';
 import { Brain, safeToSay } from '../brain/llm.js';
 import { findReference } from '../brain/listen.js';
+import { findPromises } from '../brain/promises.js';
 import { mayCall, mayRecord, type Verdict } from '../domain/policy.js';
 import { OUTCOME_TEXT, isOver } from '../domain/state.js';
 import { RATES, billedMinutes, llmRate, outboundRate } from '../domain/money.js';
-import { showPhone } from '../domain/phone.js';
-import { plainHandoffLine, minutes } from '../domain/words.js';
+import { localHours, sayCode, showPhone, zoneOf } from '../domain/phone.js';
+import { sayDay } from '../domain/days.js';
+import { brokenPromiseLine, plainHandoffLine, minutes } from '../domain/words.js';
 import { el, relay, room, twiml } from '../telephony/twiml.js';
-import type { Brief, Errand, Outcome } from '../domain/types.js';
+import type { Brief, Errand, Outcome, Promised } from '../domain/types.js';
 import type { AgentSession } from './agent.js';
 
 export type Log = { info: Function; warn: Function; error: Function };
@@ -58,6 +60,11 @@ export class Switchboard {
     });
   }
 
+  /** The rules about the number alone, for someone who has not told us who they are yet. */
+  async checkTarget(target: string): Promise<Verdict> {
+    return mayCall(this.d.cfg, { target, now: clock.now(), blockedReason: await this.d.repo.blocked(target), userBlocked: false, userActive: 0, totalActive: 0, userSpentCents: 0, userCapCents: 1, totalSpentCents: 0 });
+  }
+
   /** Records the errand, then dials if the rules allow it. A refusal still leaves a report behind. */
   async submit(brief: Brief, actor: 'user' | 'operator'): Promise<{ errand: Errand; verdict: Verdict }> {
     const { repo } = this.d;
@@ -94,6 +101,110 @@ export class Switchboard {
       this.d.log.error({ err }, 'could not place the call');
       await this.finish(errandId, 'error', 'The phone network refused the call.');
     }
+  }
+
+  /* ---------- what they said they would do ---------- */
+
+  /** Rings the customer to ask whether it happened. False when it is not the moment to. */
+  /** The practice line does not make anyone wait for the day: it comes once, soon after the first call of a story. */
+  hurries(brief: Pick<Brief, 'target'>) { return this.d.cfg.CHECK_BACK && this.d.cfg.PRACTICE_CHECK_SECONDS > 0 && brief.target === this.d.cfg.MOCK_NUMBER; }
+  private async hurry(errandId: string, brief: Brief) {
+    const { repo, cfg } = this.d;
+    if (!this.hurries(brief)) return;
+    const said = (await repo.promises(errandId)).filter((p) => p.status === 'waiting' && !p.asks);
+    const first = (await repo.trailBefore(errandId)).length ? null : said.find((p) => p.dated);
+    // The others would only ring again about the same pretend call.
+    for (const p of said) if (p !== first) await repo.askAgain(p.id, null);
+    if (!first || first.askAt && first.askAt.getTime() < clock.ms() + 3_600_000) return;
+    await repo.askAgain(first.id, new Date(clock.ms() + cfg.PRACTICE_CHECK_SECONDS * 1000));
+    clock.after(cfg.PRACTICE_CHECK_SECONDS * 1000 + 100, () => this.background(this.askDue())).unref();
+  }
+  async checkOn(promiseId: string): Promise<boolean> {
+    const { repo, phone, cfg } = this.d;
+    const p = await repo.promise(promiseId);
+    const e = p && await repo.errand(p.errandId);
+    if (!p || !e || !e.code || p.status !== 'waiting') return false;
+    const user = await repo.user(e.userId);
+    const day = new Date(clock.ms() - 86_400_000);
+    if (user.blockedAt || await repo.activeErrand(user.id) || await repo.spentSince(day) >= cfg.GLOBAL_DAILY_CAP_CENTS) return false;
+    if (p.callSid && ['queued', 'ringing', 'in-progress', 'initiated'].includes(await phone.callStatus(p.callSid).catch(() => ''))) return false;
+    // Rung once more the next day if this one is missed, then never again.
+    await repo.askAgain(p.id, p.asks === 0 ? new Date(clock.ms() + 86_400_000) : null);
+    const { sid } = await phone.placeCall({
+      to: user.phone, from: cfg.MAIN_NUMBER, url: this.url(`/twilio/check?p=${p.id}`),
+      statusCallback: this.url(`/twilio/status/check?p=${p.id}`), amdCallback: this.url(`/twilio/check-amd?p=${p.id}`), ringSeconds: TIMING.userRing / 1000, maxSeconds: 300,
+    });
+    await repo.asked(p.id, sid);
+    await repo.audit('agent', 'promise.ask', 'promise', p.id, { sid });
+    return true;
+  }
+  async checkTwiml(promiseId: string): Promise<string> {
+    const p = await this.d.repo.promise(promiseId);
+    if (!p || p.status !== 'waiting') return twiml(el('Hangup'));
+    return twiml(relay({
+      socket: this.socket('/ws/check'), action: this.url(`/twilio/check-done?p=${p.id}`), params: { p: p.id, sig: this.d.vault.sign(`check:${p.id}`) },
+      dtmf: true, partials: true, turnDetection: true, voiceProvider: this.d.cfg.AGENT_VOICE_PROVIDER, voice: this.d.cfg.AGENT_VOICE,
+    }));
+  }
+  async onCheckStatus(promiseId: string, body: Form) {
+    const { repo, cfg } = this.d;
+    if (!['completed', 'busy', 'no-answer', 'failed', 'canceled'].includes(body.CallStatus ?? '')) return;
+    const p = await repo.promise(promiseId);
+    const e = p && await repo.errand(p.errandId);
+    if (!p || !e) return;
+    await repo.charge({ errandId: e.id, userId: e.userId, kind: 'voice', units: billedMinutes(Number(body.CallDuration ?? 0)), unitPrice: outboundRate(cfg, body.To ?? '') });
+    if (p.status === 'waiting' && !p.askAt && e.code) {
+      const b = await repo.brief(e.briefId);
+      this.text(e, `I tried to ask whether ${b.targetLabel} did what they said. If they did not, I can call them and quote it: ${this.reportUrl(e)}`);
+    }
+  }
+  async onCheckAmd(promiseId: string, body: Form) {
+    const p = await this.d.repo.promise(promiseId);
+    const e = p && await this.d.repo.errand(p.errandId);
+    await this.d.repo.charge({ errandId: e?.id, userId: e?.userId, kind: 'amd', units: 1, unitPrice: RATES.amd });
+    if (/^(machine|fax)/.test(body.AnsweredBy ?? '')) await this.d.phone.hangup(body.CallSid!);
+  }
+
+  /** What the next person will hear, word for word. Shown before the call is made, so nobody is surprised by it. */
+  async chaseLine(p: Promised): Promise<{ line: string; reference: string | null; day: string }> {
+    const { repo } = this.d;
+    const e = (await repo.errand(p.errandId))!;
+    const zone = await zoneOf((await repo.user(e.userId)).phone);
+    // The newest reference they gave about this, even if this call brought none.
+    let reference = e.reference;
+    const trail = await repo.trailBefore(e.id);
+    for (const t of [...trail].reverse()) reference ??= (await repo.errand(t.errandId))?.reference ?? null;
+    const day = sayDay(p.saidAt, zone);
+    return { line: brokenPromiseLine({ who: p.who, day, quote: p.quote }, reference && sayCode(reference), trail.length + 1), reference, day };
+  }
+  /** Calls them back about something they said and did not do. The errand is new; the words are theirs. */
+  async chase(promiseId: string, actor: 'user' | 'operator'): Promise<{ errand: Errand | null; verdict: Verdict }> {
+    const { repo } = this.d;
+    const p = (await repo.promise(promiseId))!;
+    if (p.chasedBy) return { errand: await repo.errand(p.chasedBy), verdict: { ok: true } };
+    await repo.settlePromise(p.id, 'broken');
+    const e = (await repo.errand(p.errandId))!;
+    const old = await repo.brief(e.briefId);
+    const verdict = await this.check(e.userId, old.target);
+    if (!verdict.ok) return { errand: null, verdict };
+    const { line, reference, day } = await this.chaseLine(p);
+    const brief = await repo.confirmBrief({
+      userId: e.userId, intent: old.intent, target: old.target, targetLabel: old.targetLabel, forbidden: old.forbidden, preferredOutcome: null,
+      need: `ask why they have not done what they said on ${day}`,
+      identifiers: [...old.identifiers.filter((i) => i.label !== 'reference number'), ...(reference ? [{ label: 'reference number', value: reference }] : [])],
+    });
+    await repo.setHandoffLine(brief.id, line);
+    const sent = await this.submit({ ...brief, handoffLine: line }, actor);
+    await repo.startChase(p.id, sent.errand.id);
+    await repo.audit(actor, 'promise.chase', 'promise', p.id, { errand: sent.errand.id });
+    return sent;
+  }
+  /** "They said it would be done by Friday, January 1. I will ring you then to check." */
+  private async promiseText(e: Errand): Promise<string> {
+    const p = (await this.d.repo.promises(e.id)).find((x) => x.dated && x.askAt);
+    if (!p) return '';
+    if (this.hurries(await this.d.repo.brief(e.briefId))) return ' They promised something. On the practice line I check at once, so I will ring you in a minute.';
+    return ` They promised something by ${sayDay(p.dueAt, await zoneOf((await this.d.repo.user(e.userId)).phone))}. I will ring you after that to check.`;
   }
 
   /* ---------- TwiML for the agent's leg ---------- */
@@ -212,8 +323,16 @@ export class Switchboard {
   private async bridgeOver(e: Errand) {
     const now = (await this.d.repo.errand(e.id))!;
     if (now.runtime.handoffId) await this.d.repo.patchHandoff(now.runtime.handoffId, { bridge_ended_at: clock.now() });
-    const outcome: Outcome = now.runtime.handoffReason === 'authentication' ? 'authentication_required' : now.runtime.wrongDepartment ? 'wrong_department' : 'connected';
+    const outcome: Outcome = now.runtime.handoffReason === 'authentication' ? 'authentication_required' : now.runtime.wrongDepartment ? 'wrong_department' : await this.unheard(e.id) ? 'not_heard' : 'connected';
     await this.finish(e.id, outcome, null);
+  }
+
+  /** They spoke after you were joined, and you never did. Says nothing when the transcript itself is missing. */
+  private async unheard(errandId: string): Promise<boolean> {
+    const h = (await this.d.repo.handoffs(errandId)).at(-1);
+    if (!h?.bridge_started_at) return false;
+    const after = (await this.d.repo.transcript(errandId)).filter((l) => new Date(l.at) >= new Date(h.bridge_started_at));
+    return after.some((l) => l.speaker === 'line') && !after.some((l) => l.speaker === 'user');
   }
 
   /* ---------- call status ---------- */
@@ -284,11 +403,17 @@ export class Switchboard {
     const already = (await repo.leg(sid))?.recordingSid;
     try {
       if (already) {
-        if (e.runtime.recordingPaused) { await repo.patchRuntime(errandId, { recordingPaused: false }); await phone.pauseRecording(sid, already, false); }
+        if (e.runtime.recordingPaused) {
+          await repo.patchRuntime(errandId, { recordingPaused: false });
+          await phone.pauseRecording(sid, already, false);
+          const began = (await repo.leg(sid))?.recordingStartedAt;
+          if (began && e.runtime.recordingPausedAt) await repo.recordingBegan(sid, new Date(began.getTime() + clock.ms() - new Date(e.runtime.recordingPausedAt).getTime()));
+        }
         return;
       }
       const rec = await phone.startRecording(sid, this.url(`/twilio/recording?e=${errandId}`));
       await repo.setRecording(sid, rec.sid, null);
+      await repo.recordingBegan(sid, clock.now());
       await repo.audit('agent', 'recording.start', 'errand', errandId, rec);
     } catch (err) { this.d.log.warn({ err }, 'recording did not start'); }
   }
@@ -296,7 +421,7 @@ export class Switchboard {
     const e = (await this.d.repo.errand(errandId))!;
     const leg = await this.d.repo.leg(e.runtime.targetCallSid ?? '');
     if (!leg?.recordingSid || e.runtime.recordingRefused) return;
-    await this.d.repo.patchRuntime(errandId, { recordingPaused: true });
+    await this.d.repo.patchRuntime(errandId, { recordingPaused: true, recordingPausedAt: clock.now().toISOString() });
     await this.d.phone.pauseRecording(leg.callSid, leg.recordingSid, true).catch((err) => this.d.log.warn({ err }, 'recording did not pause'));
   }
   async refuseRecording(errandId: string) {
@@ -344,7 +469,7 @@ export class Switchboard {
     if (outcome === 'connected' || e.runtime.handoffId) for (const leg of await repo.legs(errandId)) if (leg.role === 'target') await repo.markMenusWorked(leg.callSid);
     await this.writeReport(errandId, false);
     if (e.startedAt) {
-      this.text(e, `${OUTCOME_TEXT[outcome]}. Your report: ${this.reportUrl(e)}`);
+      this.text(e, `${OUTCOME_TEXT[outcome]}.${await this.promiseText(e)} Your report: ${this.reportUrl(e)}`);
       // The last few words of a call reach us after it ends. Write the full report once they have.
       this.background(clock.sleep(6_000).then(() => this.writeReport(errandId, true)));
     }
@@ -353,6 +478,16 @@ export class Switchboard {
   async kill(errandId: string, actor: 'user' | 'operator') {
     await this.d.repo.audit(actor, 'errand.kill', 'errand', errandId);
     await this.finish(errandId, 'abandoned', actor === 'user' ? 'You stopped this call.' : 'The operator stopped this call.');
+  }
+
+  /** Forgets a finished call: audio first, because that copy is not ours. */
+  async erase(errandId: string) {
+    const e = await this.d.repo.errand(errandId);
+    if (!e || !isOver(e.status)) return false;
+    for (const leg of await this.d.repo.legs(errandId)) if (leg.recordingSid) await this.d.phone.deleteRecording(leg.recordingSid);
+    await this.d.repo.erase(errandId);
+    await this.d.repo.audit('user', 'errand.erase', 'errand', errandId);
+    return true;
   }
 
   text(e: Errand, body: string) {
@@ -378,6 +513,7 @@ export class Switchboard {
   private async composeReport(errandId: string, withModel: boolean) {
     const { repo, brain } = this.d;
     const e = (await repo.errand(errandId))!;
+    if (isOver(e.status) && !e.code) return; // erased while its last words were on their way
     const brief = await repo.brief(e.briefId);
     const lines = await repo.transcript(errandId);
     const handoff = (await repo.handoffs(errandId)).at(-1);
@@ -389,14 +525,23 @@ export class Switchboard {
 
     let reference = e.reference ?? findReference(afterHuman.filter((l) => l.speaker === 'line').map((l) => l.text));
     let outcome = e.outcome!;
+    // Your words can reach us after the call has ended.
+    if (outcome === 'not_heard' && !(await this.unheard(errandId))) { outcome = e.outcome = 'connected'; await repo.reviseOutcome(errandId, outcome); }
+    const zone = await zoneOf((await repo.user(e.userId)).phone);
+    const theirs = afterHuman.filter((l) => l.speaker === 'line').map((l) => ({ at: new Date(l.at), text: l.text }));
+    const keep = (picked: string[] = []) => (e.status === 'completed' ? repo.addPromises(errandId, findPromises(theirs, zone, picked), this.d.cfg.CHECK_BACK) : undefined);
+    await keep();
+    await this.hurry(errandId, brief);
     let summary = this.plainSummary(brief, e, holdSeconds, handoff?.callback_number_taken ?? null, reference);
     if (withModel && e.status === 'completed' && afterHuman.some((l) => l.speaker === 'line')) {
       const r = await brain.report({
-        brief: { errand: brief.need, business: brief.targetLabel, wanted: brief.preferredOutcome, must_not: brief.forbidden },
+        brief: { errand: brief.need, business: brief.targetLabel, wanted: brief.preferredOutcome, customer_rules: brief.forbidden },
         outcome, transcript: afterHuman.map((l) => `${l.speaker.toUpperCase()}: ${l.text}`).join('\n').slice(0, 60_000),
       }, this.usage(errandId, e.userId));
       if (r) {
         summary = r.summary;
+        await keep(r.promises);
+        await this.hurry(errandId, brief);
         // A reference is evidence. Keep a model's version only if those characters were really said.
         const heard = afterHuman.filter((l) => l.speaker === 'line').map((l) => l.text).join(' ').replace(/[^a-z0-9]/gi, '').toUpperCase();
         const ref = r.reference_number?.replace(/[^a-z0-9]/gi, '').toUpperCase();
@@ -414,6 +559,7 @@ export class Switchboard {
     const ref = reference ? ` They gave the reference ${reference}.` : '';
     switch (e.outcome) {
       case 'connected': return `I reached a person at ${b.targetLabel} and joined you to them.${waited}${ref}`;
+      case 'not_heard': return `I reached a person at ${b.targetLabel} and joined you to them, but they could not hear you.${waited}${ref}`;
       case 'wrong_department': return `I reached a person at ${b.targetLabel} and joined you to them, but they said it was the wrong department.${waited}${ref}`;
       case 'authentication_required': return `${b.targetLabel} asked for your ${e.runtime.secretAsked ?? 'personal details'}, which only you should give, so I handed the call to you.${waited}`;
       case 'user_unavailable': return `A person at ${b.targetLabel} answered, but your phone did not.${waited}${callback ? ` They said to call back on ${showPhone(callback)}.` : ''}${ref}`;
@@ -437,6 +583,17 @@ export class Switchboard {
     }
   }
 
+  private async askDue() {
+    const { repo, cfg } = this.d;
+    for (const p of await repo.takeDuePromises()) {
+      const e = (await repo.errand(p.errandId))!;
+      const hours = await localHours((await repo.user(e.userId)).phone, clock.now());
+      // Someone who hung up a minute ago is awake.
+      const awake = clock.ms() - p.saidAt.getTime() < 30 * 60_000 || hours.every((h) => h >= Math.max(cfg.CALL_WINDOW_START, cfg.CALL_WINDOW_START ? 9 : 0) && h < cfg.CALL_WINDOW_END);
+      const rang = awake && await this.checkOn(p.id).catch((err) => { this.d.log.error({ err }, 'could not ring about a promise'); return false; });
+      if (!rang) await repo.askAgain(p.id, new Date(clock.ms() + 30 * 60_000));
+    }
+  }
   async tick() {
     const { repo, phone, cfg } = this.d;
     for (const { errand_id } of await repo.takeDueReminders()) {
@@ -445,6 +602,7 @@ export class Switchboard {
       const b = await repo.brief(e.briefId);
       this.text(e, `You asked me to remind you about ${b.targetLabel}. To have me call them again, open ${this.reportUrl(e)}`);
     }
+    await this.askDue();
     const before = new Date(clock.ms() - cfg.RETENTION_DAYS * 86_400_000);
     for (const r of await repo.expiredRecordings(before)) {
       await phone.deleteRecording(r.recording_sid);

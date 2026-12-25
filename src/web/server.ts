@@ -6,7 +6,6 @@ import type { Duplex } from 'node:stream';
 import Fastify, { LogController, type FastifyReply, type FastifyRequest } from 'fastify';
 import formbody from '@fastify/formbody';
 import { WebSocketServer } from 'ws';
-import { timezones } from 'libphonenumber-geo-carrier';
 import { parsePhoneNumberFromString } from 'libphonenumber-js';
 import { clock } from '../clock.js';
 import type { Config } from '../config.js';
@@ -16,6 +15,7 @@ import { Repo } from '../db/repo.js';
 import { Brain } from '../brain/llm.js';
 import { guessIntent } from '../brain/intake.js';
 import { AgentSession } from '../calls/agent.js';
+import { CheckSession } from '../calls/check.js';
 import { IntakeSession } from '../calls/intake.js';
 import { Switchboard } from '../calls/switchboard.js';
 import { RepSession } from '../mock/rep.js';
@@ -26,14 +26,17 @@ import { HoldListener } from '../telephony/audio.js';
 import { el, relay, twiml } from '../telephony/twiml.js';
 import { RATES, billedMinutes, dollars, outboundRate } from '../domain/money.js';
 import { isOver } from '../domain/state.js';
-import { maskPhone } from '../domain/phone.js';
-import type { Errand } from '../domain/types.js';
-import * as pages from './pages.js';
+import { maskPhone, showPhone, zoneOf } from '../domain/phone.js';
+import { SHORT_CODES } from '../domain/policy.js';
+import { redact, secretIn } from '../domain/secrets.js';
+import { UNNAMED, type DraftBody, type Errand, type Promised } from '../domain/types.js';
+
+import * as pages from './pages/index.js';
 
 type Form = Record<string, string>;
 const require = createRequire(import.meta.url);
 const ASSETS: Record<string, [string, string]> = {
-  'site.css': ['text/css', ''], 'console.js': ['text/javascript', ''], 'icon.svg': ['image/svg+xml', ''], 'hold.mp3': ['audio/mpeg', ''],
+  'site.css': ['text/css', ''], 'site.js': ['text/javascript', ''], 'share.png': ['image/png', ''], 'icon-180.png': ['image/png', ''], 'icon.svg': ['image/svg+xml', ''], 'hold.mp3': ['audio/mpeg', ''],
   'archivo.woff2': ['font/woff2', '@fontsource-variable/archivo/files/archivo-latin-standard-normal.woff2'],
   'courier.woff2': ['font/woff2', '@fontsource/courier-prime/files/courier-prime-latin-400-normal.woff2'],
   'courier-bold.woff2': ['font/woff2', '@fontsource/courier-prime/files/courier-prime-latin-700-normal.woff2'],
@@ -53,6 +56,7 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
   app.addHook('onSend', async (_req, reply) => {
     reply.headers({
       'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY',
+      ...(cfg.PUBLIC_URL.startsWith('https:') ? { 'strict-transport-security': 'max-age=31536000' } : {}),
       'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
     });
   });
@@ -106,6 +110,17 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
     hook('/twilio/recording', (id, body) => sb.onRecording(id, body));
     hook('/twilio/transcript', (id, body) => sb.onTranscript(id, body));
 
+    const p = (req: FastifyRequest) => String((req.query as Form).p ?? '');
+    t.post('/twilio/check', async (req, reply) => xml(reply, await sb.checkTwiml(p(req))));
+    t.post('/twilio/check-done', async (req, reply) => {
+      const about = await repo.promise(p(req));
+      const of = about && await repo.errand(about.errandId);
+      await repo.charge({ errandId: of?.id, userId: of?.userId, kind: 'relay', units: billedMinutes(Number(b(req).SessionDuration ?? 0)), unitPrice: RATES.relay });
+      return xml(reply, twiml(el('Hangup')));
+    });
+    t.post('/twilio/status/check', async (req, reply) => { await sb.onCheckStatus(p(req), b(req)); return reply.code(204).send(); });
+    t.post('/twilio/check-amd', async (req, reply) => { await sb.onCheckAmd(p(req), b(req)); return reply.code(204).send(); });
+
     if (cfg.MOCK_NUMBER) {
       t.post('/mock/voice', async (req, reply) => xml(reply, businessTwiml(cfg, vault, req.query as Form, b(req).Digits)));
       t.post('/mock/done', async (req, reply) => {
@@ -121,6 +136,7 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
   const sockets: Record<string, (ws: import('ws').WebSocket) => void> = {
     '/ws/intake': (ws) => void new IntakeSession(ws, sb),
     '/ws/agent': (ws) => void new AgentSession(ws, sb),
+    '/ws/check': (ws) => void new CheckSession(ws, sb),
     ...(cfg.MOCK_NUMBER ? { '/ws/rep': (ws: import('ws').WebSocket) => void new RepSession(ws, sb) } : {}),
     ...(cfg.HOLD_AUDIO ? { '/ws/audio': (ws: import('ws').WebSocket) => {
       let id = '';
@@ -154,8 +170,6 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
 
   /* ---------- public pages ---------- */
   const html = (reply: FastifyReply, body: string) => reply.type('text/html; charset=utf-8').header('cache-control', 'no-store').send(body);
-  app.get('/', async (_req, reply) => html(reply, pages.landing(cfg)));
-
   const attempts = new Map<string, { n: number; until: number }>();
   const tooMany = (key: string, max: number) => {
     const now = Date.now();
@@ -167,32 +181,118 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
   app.post('/lookup', async (req, reply) => {
     const { code = '', last4 = '' } = (req.body ?? {}) as Form;
     if (tooMany(`ip:${req.ip}`, 8) || tooMany('everyone', 200)) return html(reply.code(429), pages.landing(cfg, { notice: 'Too many tries. Wait ten minutes, then try again.' }));
-    const found = await repo.errandByCode(code.replace(/\D/g, ''), last4.replace(/\D/g, ''));
+    const digits = code.replace(/\D/g, '');
+    const found = digits.length === 6 ? await repo.errandByCode(digits, last4.replace(/\D/g, '')) : null;
     if (!found) return html(reply.code(404), pages.landing(cfg, { notice: 'No report matches that code and phone. Check both and try again.' }));
+    remember(req, reply, found.token);
     return reply.redirect(`/r/${found.token}`, 303);
   });
+
+  /* ---------- handing over a call on the website ---------- */
+  /** Which reports this browser started. The tokens are the keys, so the list needs no other secret. */
+  const mine = (req: FastifyRequest) => (/(?:^|;\s*)calls=([^;]*)/.exec(req.headers.cookie ?? '')?.[1] ?? '').split('.').filter((t) => /^[\w-]{32}$/.test(t)).slice(0, 40);
+  const setMine = (reply: FastifyReply, tokens: string[]) => reply.header('set-cookie', `calls=${tokens.join('.')}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${tokens.length ? 180 * 86_400 : 0}${cfg.PUBLIC_URL.startsWith('https:') ? '; Secure' : ''}`);
+  const remember = (req: FastifyRequest, reply: FastifyReply, token: string) => setMine(reply, [token, ...mine(req).filter((t) => t !== token)].slice(0, 40));
+
+  app.get<{ Querystring: { edit?: string } }>('/', async (req, reply) => {
+    const d = req.query.edit ? await repo.draftByToken(req.query.edit) : null;
+    return html(reply, pages.landing(cfg, d && !d.errandId ? { form: { values: { ...d.body, target: d.body.practice ? '' : showPhone(d.body.target), label: d.body.practice ? '' : d.body.label }, errors: {} } } : {}));
+  });
+  app.post('/start', async (req, reply) => {
+    const f = (req.body ?? {}) as Form;
+    const text = (k: string, max: number) => (f[k] ?? '').replace(/[‘’]/g, "'").replace(/\s+/g, ' ').trim().slice(0, max);
+    const practice = f.who === 'practice' && !!cfg.MOCK_NUMBER;
+    const typed: DraftBody = { practice, target: text('target', 40), label: text('label', 60), need: text('need', 300), avoid: text('avoid', 200), name: text('name', 60), account: text('account', 40) };
+    const errors: pages.FormErrors = {};
+    const phone = practice ? null : parsePhoneNumberFromString(typed.target, cfg.DEFAULT_COUNTRY as any);
+    const target = practice ? cfg.MOCK_NUMBER! : phone?.isPossible() ? phone.number : null;
+    if (!practice && SHORT_CODES.has(typed.target.replace(/\D/g, ''))) errors.target = 'I cannot call emergency or short numbers. Call that one yourself.';
+    else if (!target) errors.target = typed.target ? 'That is not a full phone number. Include the area code, and the country code outside your own.' : 'Which number should I call?';
+    else { const v = await sb.checkTarget(target); if (!v.ok) errors.target = v.outcome === 'outside_hours' ? 'It is outside normal hours where that number is. Try again in their daytime.' : v.say.replace(/ Say practice line.*$/, ' Choose the practice line above to try it.'); }
+    if (typed.need.length < 4) errors.need = 'Tell me what you need, such as “cancel my broadband”.';
+    for (const k of ['need', 'avoid', 'account', 'name'] as const) {
+      const digits = typed[k].replace(/[ -]/g, '');
+      const secret = k === 'avoid' ? null : secretIn(typed[k]);
+      if (redact(typed[k]) !== typed[k] || /\d{13,}/.test(digits)) errors[k] = 'That looks like a card number. Take it out. I never pass those on.';
+      else if (secret && /\d{3}/.test(digits)) errors[k] = `That looks like a ${secret}. Take it out, and give it yourself once you are connected.`;
+    }
+    if (!Object.keys(errors).length && (tooMany(`start:${req.ip}`, 20) || tooMany('start:everyone', 600))) errors.need = 'Too many requests from here. Wait ten minutes, then try again.';
+    if (Object.keys(errors).length) return html(reply.code(422), pages.landing(cfg, { form: { values: typed, errors } }));
+    const d = await repo.createDraft({ ...typed, target: target!, label: practice ? 'Northwind Broadband' : typed.label }, 30);
+    return reply.redirect(`/start/${d.token}`, 303);
+  });
+  type S = { Params: { token: string } };
+  /** Where a draft has got to: still waiting, now a call, or gone. */
+  const progress = async (token: string) => {
+    const d = await repo.draftByToken(token);
+    if (!d) return null;
+    const e = d.errandId ? await repo.errand(d.errandId) : null;
+    return { d, e, expired: !e && d.expiresAt.getTime() < clock.ms() };
+  };
+  app.get<S>('/start/:token', async (req, reply) => {
+    const p = await progress(req.params.token);
+    if (p?.e) { remember(req, reply, p.e.token); return reply.redirect(`/r/${p.e.token}`, 303); }
+    if (!p || p.expired) return html(reply.code(410), pages.message(cfg, 'That code has run out', 'Codes work for 30 minutes. Nobody was called. Write it again and I will give you a new one.'));
+    return html(reply, pages.confirm(cfg, p.d));
+  });
+  // Coming back through /start sets the cookie on the way to the report.
+  app.get<S>('/start/:token/state', async (req, reply) => { const p = await progress(req.params.token); reply.header('cache-control', 'no-store'); return { go: !p || p.e || p.expired ? `/start/${req.params.token}` : null }; });
+  app.get('/calls', async (req, reply) => {
+    const list = [];
+    for (const t of mine(req)) { const e = await repo.errandByToken(t); if (e) { const b = await repo.brief(e.briefId); list.push({ e, label: b.targetLabel === UNNAMED ? showPhone(b.target) : b.targetLabel, need: b.need, zone: await zoneOf((await repo.user(e.userId)).phone) }); } }
+    return html(reply, pages.calls(cfg, list.sort((a, b) => b.e.createdAt.getTime() - a.e.createdAt.getTime())));
+  });
+  app.post('/calls/clear', async (_req, reply) => { setMine(reply, []); return reply.redirect('/calls', 303); });
+  app.get('/privacy', async (_req, reply) => html(reply, pages.privacy(cfg)));
+  app.get('/terms', async (_req, reply) => html(reply, pages.terms(cfg)));
+  app.get('/robots.txt', async (_req, reply) => reply.type('text/plain').send(`User-agent: *\nDisallow: /r/\nDisallow: /start/\nDisallow: /console\nSitemap: ${cfg.PUBLIC_URL}/sitemap.xml\n`));
+  app.get('/sitemap.xml', async (_req, reply) => reply.type('application/xml').send(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${['/', '/privacy', '/terms'].map((p) => `<url><loc>${pub(p)}</loc></url>`).join('')}</urlset>`));
 
   const load = async (e: Errand): Promise<pages.ReportData> => {
     const user = await repo.user(e.userId);
     const brief = await repo.brief(e.briefId);
-    const parsed = parsePhoneNumberFromString(user.phone);
-    const zones = parsed ? await timezones(parsed as any).catch(() => null) : null;
+    const promises = await repo.promises(e.id);
+    const chases: Record<string, string> = {};
+    for (const p of promises) if (p.chasedBy) chases[p.chasedBy] = (await repo.errand(p.chasedBy))!.token;
+    const trail = await Promise.all((await repo.trailBefore(e.id)).map(async (p) => ({ p, token: (await repo.errand(p.errandId))!.token })));
     return {
-      errand: e, brief, phone: user.phone, report: await repo.report(e.id), legs: await repo.legs(e.id), lines: await repo.transcript(e.id),
-      menus: await repo.menuNodes(e.id), holds: await repo.holds(e.id), handoff: (await repo.handoffs(e.id)).at(-1) ?? null, zone: zones?.length === 1 ? zones[0]! : 'UTC',
+      promises, trail, chases, errand: e,
+      soon: !!e.endedAt && clock.ms() - e.endedAt.getTime() < 300_000 && !trail.length && sb.hurries(brief) && promises.some((p) => p.dated && (p.status === 'waiting' || p.status === 'broken') && !p.chasedBy), brief, phone: user.phone, report: await repo.report(e.id), legs: await repo.legs(e.id), lines: await repo.transcript(e.id),
+      menus: await repo.menuNodes(e.id), holds: await repo.holds(e.id), handoff: (await repo.handoffs(e.id)).at(-1) ?? null, zone: await zoneOf(user.phone), now: clock.ms(),
     };
   };
   type R = { Params: { token: string }; Querystring: { did?: string } };
   const withErrand = (fn: (e: Errand, req: FastifyRequest<R>, reply: FastifyReply) => Promise<unknown>) => async (req: FastifyRequest<R>, reply: FastifyReply) => {
     const e = await repo.errandByToken(req.params.token);
-    if (!e) return html(reply.code(404), pages.landing(cfg, { notice: 'That report does not exist, or the link is incomplete.' }));
+    if (!e) return html(reply.code(404), pages.message(cfg, 'No report here', 'The link is incomplete, or the call was deleted.'));
     return fn(e, req, reply);
   };
   const DID: Record<string, string> = {
     remind: 'I will text you about this tomorrow. I will not call them unless you ask.', keep: 'The recording will be kept.', stop: 'The call has been stopped.',
+    ringing: 'Your phone is about to ring.', notnow: 'I cannot ring you just now. Try again when your current call has ended.',
     unsent: 'Your reminder is set, but text messages are turned off on this line, so note it down yourself too.',
   };
-  app.get<R>('/r/:token', withErrand(async (e, req, reply) => html(reply, pages.report(await load(e), cfg, req.query.did ? DID[req.query.did] : undefined))));
+  app.get<R>('/r/:token', withErrand(async (e, req, reply) => html(reply, pages.report(await load(e), cfg, req.query.did ? DID[req.query.did] : undefined, req.query.did === 'ringing'))));
+  const open = (d: pages.ReportData) => d.promises.some((p) => p.status === 'waiting' || (p.status === 'broken' && !p.chasedBy));
+  app.get<R>('/r/:token/live', withErrand(async (e, req, reply) => {
+    const d = await load(e);
+    const done = isOver(e.status);
+    reply.header('cache-control', 'no-store');
+    // The summary and the recording land a little after the call ends, so keep looking for a while.
+    return { html: pages.reportBody(d, cfg).s, title: /<title>([^<]*)/.exec(pages.report(d, cfg))![1]!.replace(/&#39;/g, "'").replace(/&amp;/g, '&'), done,
+      // While your phone rings about a promise, wait for what you say. If it starts a call, the page goes there.
+      go: Object.values(d.chases)[0], settled: 'ring' in req.query || d.soon ? !open(d) : done && clock.ms() - e.endedAt!.getTime() > 45_000 };
+  }));
+  app.get<R>('/r/:token/delete', withErrand(async (e, _req, reply) => {
+    if (!isOver(e.status)) return reply.redirect(`/r/${e.token}`, 303);
+    const b = await repo.brief(e.briefId);
+    return html(reply, pages.confirmDelete(cfg, e.token, b.targetLabel));
+  }));
+  app.post<R>('/r/:token/delete', withErrand(async (e, req, reply) => {
+    if (!(await sb.erase(e.id))) return reply.redirect(`/r/${e.token}`, 303);
+    setMine(reply, mine(req).filter((t) => t !== e.token));
+    return html(reply, pages.message(cfg, 'Deleted', 'The recording, the transcript and your request are gone.'));
+  }));
   app.get<R>('/r/:token/transcript.txt', withErrand(async (e, _req, reply) => reply.type('text/plain; charset=utf-8').header('content-disposition', 'attachment; filename="call-transcript.txt"').send(pages.transcriptText(await load(e)))));
   app.get<R>('/r/:token/recording', withErrand(async (e, req, reply) => {
     const leg = (await repo.legs(e.id)).find((l) => l.recordingSid && l.recordingUrl);
@@ -201,11 +301,46 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
     if (!r.body || r.status >= 400) return reply.code(502).send('The recording is not available right now.');
     return reply.code(r.status).headers({ ...r.headers, 'cache-control': 'private, no-store' }).send(Readable.fromWeb(r.body as any));
   }));
-  app.post<R>('/r/:token/again', withErrand(async (e, _req, reply) => {
+  const labelOf = (b: { targetLabel: string; target: string }) => (b.targetLabel === UNNAMED ? showPhone(b.target) : b.targetLabel);
+  app.get<R>('/r/:token/again', withErrand(async (e, _req, reply) => {
+    if (!isOver(e.status)) return reply.redirect(`/r/${e.token}`, 303);
+    const brief = await repo.brief(e.briefId);
+    return html(reply, pages.confirmCall(cfg, { token: e.token, action: `/r/${e.token}/again`, label: labelOf(brief), need: brief.need.replace(/[.\s]+$/, '') }));
+  }));
+  /** A promise belongs to one report, and only that report's link can touch it. */
+  type P = { Params: { token: string; id: string; what: string } };
+  const withPromise = (fn: (p: Promised, e: Errand, req: FastifyRequest<P>, reply: FastifyReply) => Promise<unknown>) => withErrand(async (e, req, reply) => {
+    const p = await repo.promise((req.params as unknown as P['Params']).id);
+    if (!p || p.errandId !== e.id) return reply.redirect(`/r/${e.token}`, 303);
+    return fn(p, e, req as unknown as FastifyRequest<P>, reply);
+  });
+  app.get<R>('/r/:token/promise/:id/chase', withPromise(async (p, e, _req, reply) => {
+    if (p.chasedBy) return reply.redirect(`/r/${e.token}`, 303);
+    return html(reply, pages.confirmCall(cfg, { token: e.token, action: `/r/${e.token}/promise/${p.id}/chase`, label: labelOf(await repo.brief(e.briefId)), line: (await sb.chaseLine(p)).line }));
+  }));
+  app.post<R>('/r/:token/promise/:id/:what', withPromise(async (p, e, req, reply) => {
+    const what = req.params.what;
+    const back = (did = '') => reply.redirect(`/r/${e.token}${did && `?did=${did}`}`, 303);
+    if (what === 'chase') {
+      const { errand, verdict } = await sb.chase(p.id, 'user');
+      if (!verdict.ok || !errand) return html(reply.code(409), pages.report(await load(e), cfg, verdict.ok ? undefined : verdict.say));
+      remember(req, reply, errand.token);
+      return reply.redirect(`/r/${errand.token}`, 303);
+    }
+    if (p.chasedBy) return back();
+    if (what === 'ask' && (await repo.brief(e.briefId)).target === cfg.MOCK_NUMBER) return back((await sb.checkOn(p.id)) ? 'ringing' : 'notnow');
+    if (what === 'kept' || what === 'broken' || what === 'dropped' || what === 'waiting') {
+      await repo.settlePromise(p.id, what);
+      await repo.audit('user', `promise.${what}`, 'promise', p.id);
+    }
+    return back();
+  }));
+  app.post<R>('/r/:token/again', withErrand(async (e, req, reply) => {
     const brief = await repo.brief(e.briefId);
     const v = await sb.check(e.userId, brief.target);
     if (!v.ok) return html(reply.code(409), pages.report(await load(e), cfg, v.say));
     const { errand } = await sb.submit(brief, 'user');
+    remember(req, reply, errand.token);
     return reply.redirect(`/r/${errand.token}`, 303);
   }));
   app.post<R>('/r/:token/remind', withErrand(async (e, _req, reply) => {
@@ -222,23 +357,21 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
     return cents;
   };
   const LATENCY: [string, string, number][] = [['Menu heard to key pressed', 'menu_to_digit_ms', 1500], ['Person heard to your phone dialled', 'human_to_bridge_ms', 5000], ['Person heard to you on the line', 'human_to_user_ms', 25_000], ['Handing off a call, start to finish', 'intake_ms', 40_000]];
-  const consoleData = async (): Promise<pages.ConsoleData> => {
-    const live = await Promise.all((await repo.openErrands()).map(async (e) => {
-      const b = await repo.brief(e.briefId);
-      return {
-        id: e.id, token: e.token, status: e.status, label: b.targetLabel, number: b.target, user: maskPhone((await repo.user(e.userId)).phone), need: b.need, attempts: e.attempts,
-        seconds: e.startedAt ? (clock.ms() - e.startedAt.getTime()) / 1000 : 0, holdSeconds: sb.heldFor(e), spend: await spendNow(e), lines: (await repo.transcript(e.id)).slice(-60),
-      };
-    }));
-    const metrics = (await repo.recentErrands(200)).map((e) => e.metrics);
+  const liveNow = async (): Promise<pages.Live[]> => Promise.all((await repo.openErrands()).map(async (e) => {
+    const b = await repo.brief(e.briefId);
     return {
-      live, spentToday: await repo.spentSince(new Date(clock.ms() - 86_400_000)), cap: cfg.GLOBAL_DAILY_CAP_CENTS,
-      latency: LATENCY.map(([name, key, target]) => {
-        const v = metrics.map((m) => m[key]).filter((x): x is number => typeof x === 'number').sort((a, b) => a - b);
-        const at = (q: number) => (v.length ? v[Math.min(v.length - 1, Math.floor(q * v.length))]! : null);
-        return { name, target, median: at(0.5), p95: at(0.95), n: v.length };
-      }),
+      id: e.id, token: e.token, status: e.status, label: b.targetLabel, number: b.target, user: maskPhone((await repo.user(e.userId)).phone), need: b.need, attempts: e.attempts,
+      seconds: e.startedAt ? (clock.ms() - e.startedAt.getTime()) / 1000 : 0, holdSeconds: sb.heldFor(e), spend: await spendNow(e), lines: (await repo.transcript(e.id)).slice(-60),
     };
+  }));
+  const frame = async (notice?: string): Promise<pages.Frame> => ({ live: (await repo.openErrands()).length, spent: await repo.spentSince(new Date(clock.ms() - 86_400_000)), cap: cfg.GLOBAL_DAILY_CAP_CENTS, notice });
+  const speed = async (): Promise<pages.Speed[]> => {
+    const metrics = (await repo.recentErrands(200)).map((e) => e.metrics);
+    return LATENCY.map(([name, key, target]) => {
+      const v = metrics.map((m) => m[key]).filter((x): x is number => typeof x === 'number').sort((a, b) => a - b);
+      const at = (q: number) => (v.length ? v[Math.min(v.length - 1, Math.floor(q * v.length))]! : null);
+      return { name, target, median: at(0.5), p95: at(0.95), n: v.length };
+    });
   };
   await app.register(async (c) => {
     c.addHook('onRequest', async (req, reply) => {
@@ -252,29 +385,37 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
       // The browser attaches the password by itself, so make sure the form was ours.
       if (req.method === 'POST' && req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin') return reply.code(403).send('Forbidden');
     });
-    const show = async (reply: FastifyReply, notice?: string) => {
-      const recent = await Promise.all((await repo.recentErrands(25)).map(async (e) => ({ e, b: await repo.brief(e.briefId) })));
-      return html(reply, pages.consolePage(await consoleData(), { recent, failures: await repo.failuresByNumber(), blocks: await repo.blocklist(), cfg, notice }));
-    };
-    c.get('/console', async (_req, reply) => show(reply));
-    c.get('/console/live', async () => { const d = await consoleData(); return { html: pages.liveCalls(d), n: d.live.length, spent: dollars(d.spentToday) }; });
+    const showLive = async (reply: FastifyReply, notice?: string) => html(reply, pages.livePage(await frame(notice), await liveNow(), cfg));
+    const showNumbers = async (reply: FastifyReply, notice?: string) => html(reply, pages.numbersPage(await frame(notice), { failures: await repo.failuresByNumber(), kept: await repo.wordKept(), blocks: await repo.blocklist() }));
+    c.get('/console', async (_req, reply) => showLive(reply));
+    c.get('/console/live', async () => { const f = await frame(); return { html: pages.liveCalls(await liveNow()), n: f.live, spent: dollars(f.spent), share: Math.min(100, (f.spent / Math.max(1, f.cap)) * 100) }; });
+    c.get<{ Querystring: { q?: string; show?: string; page?: string } }>('/console/calls', async (req, reply) => {
+      const q = String(req.query.q ?? '').slice(0, 80);
+      const show = (['all', 'connected', 'missed'] as const).find((x) => x === req.query.show) ?? 'all';
+      const n = Math.max(1, Math.min(1000, Math.floor(Number(req.query.page)) || 1));
+      const rows = await repo.searchErrands({ q, show, limit: 51, offset: (n - 1) * 50 });
+      return html(reply, pages.callsPage(await frame(), { rows: rows.slice(0, 50), q, show, page: n, more: rows.length > 50 }));
+    });
+    c.get('/console/numbers', async (_req, reply) => showNumbers(reply));
+    c.get('/console/speed', async (_req, reply) => html(reply, pages.speedPage(await frame(), { speed: await speed(), outcomes: await repo.outcomesSince(new Date(clock.ms() - 30 * 86_400_000)) })));
+    c.get('/console/setup', async (_req, reply) => html(reply, pages.setupPage(await frame(), cfg)));
     c.post<{ Params: { id: string } }>('/console/kill/:id', async (req, reply) => { await sb.kill(req.params.id, 'operator'); return reply.redirect('/console', 303); });
     c.post('/console/block', async (req, reply) => {
       const { number = '', reason = '' } = req.body as Form;
       const p = parsePhoneNumberFromString(number, cfg.DEFAULT_COUNTRY as any);
-      if (!p?.isPossible()) return show(reply.code(400), 'That is not a full phone number. Include the country code.');
+      if (!p?.isPossible()) return showNumbers(reply.code(400), 'That is not a full phone number. Include the country code.');
       await repo.block(p.number, reason.slice(0, 200) || 'Blocked by the operator');
       await repo.audit('operator', 'blocklist.add', 'number', p.number, { reason });
-      return reply.redirect('/console', 303);
+      return reply.redirect('/console/numbers', 303);
     });
-    c.post('/console/unblock', async (req, reply) => { const n = (req.body as Form).number ?? ''; await repo.unblock(n); await repo.audit('operator', 'blocklist.remove', 'number', n); return reply.redirect('/console', 303); });
+    c.post('/console/unblock', async (req, reply) => { const n = (req.body as Form).number ?? ''; await repo.unblock(n); await repo.audit('operator', 'blocklist.remove', 'number', n); return reply.redirect('/console/numbers', 303); });
     c.post('/console/errand', async (req, reply) => {
       const f = req.body as Form;
       const to = parsePhoneNumberFromString(f.target ?? '', cfg.DEFAULT_COUNTRY as any); const who = parsePhoneNumberFromString(f.phone ?? '', cfg.DEFAULT_COUNTRY as any);
-      if (!to?.isPossible() || !who?.isPossible() || !f.need?.trim()) return show(reply.code(400), 'Both numbers and what to ask for are needed.');
+      if (!to?.isPossible() || !who?.isPossible() || !f.need?.trim()) return showLive(reply.code(400), 'Both numbers and what to ask for are needed.');
       const user = await repo.userByPhone(who.number);
       const v = await sb.check(user.id, to.number);
-      if (!v.ok) return show(reply.code(409), v.say);
+      if (!v.ok) return showLive(reply.code(409), v.say);
       const need = f.need.trim().slice(0, 300);
       const brief = await repo.confirmBrief({ userId: user.id, intent: guessIntent(need), need, target: to.number, targetLabel: f.label?.trim().slice(0, 80) || 'the business', identifiers: [], forbidden: [], preferredOutcome: null });
       await sb.submit(brief, 'operator');
@@ -284,8 +425,11 @@ export async function buildApp(o: { cfg: Config; db: Db; phone: Telephony; brain
 
   app.setErrorHandler((err, req, reply) => {
     log.error({ err, path: req.url.split('?')[0] }, 'request failed');
-    return reply.code((err as any).statusCode ?? 500).send('Something went wrong. Try again in a moment.');
+    const code = (err as any).statusCode ?? 500;
+    if (req.method === 'GET' && req.headers.accept?.includes('text/html')) return html(reply.code(code), pages.message(cfg, 'Something went wrong', 'This is a fault here, not something you did. Try again in a moment.'));
+    return reply.code(code).send('Something went wrong. Try again in a moment.');
   });
+  app.setNotFoundHandler((_req, reply) => html(reply.code(404), pages.message(cfg, 'Page not found', 'Check the address, or start again from the front page.')));
   // Code 1012 tells Conversation Relay to keep the call up and reconnect to whatever starts next.
   app.addHook('preClose', async () => { for (const ws of wss.clients) ws.close(1012); });
   return { app, sb, repo };

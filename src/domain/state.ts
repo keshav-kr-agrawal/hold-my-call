@@ -24,7 +24,7 @@ export class BadTransition extends Error {
 /** Which final status an outcome belongs to. */
 export function finalStatus(outcome: Outcome): 'completed' | 'failed' | 'abandoned' {
   if (outcome === 'abandoned') return 'abandoned';
-  const reachedAPerson: Outcome[] = ['connected', 'wrong_department', 'authentication_required', 'user_unavailable', 'refused_by_business'];
+  const reachedAPerson: Outcome[] = ['connected', 'wrong_department', 'authentication_required', 'user_unavailable', 'not_heard', 'refused_by_business'];
   return reachedAPerson.includes(outcome) ? 'completed' : 'failed';
 }
 
@@ -35,6 +35,7 @@ export const OUTCOME_TEXT: Record<Outcome, string> = {
   authentication_required: 'They needed something only you know',
   abandoned: 'Call stopped',
   user_unavailable: 'A person answered, but you could not be reached',
+  not_heard: 'You were joined, but they did not hear you',
   hold_limit: 'Hold went past the limit',
   closed: 'They were closed',
   voicemail: 'Only voicemail answered',

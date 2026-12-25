@@ -56,7 +56,7 @@ describe('small things', () => {
   it('turns the user\'s words around', () => { expect(toYou('cancel my broadband')).toBe('cancel your broadband'); expect(toThem('chase the refund they owe me')).toBe('chase the refund they owe them'); });
   it('reads and hides numbers', () => { expect(sayPhone('+14155550100')).toBe('4 1 5, 5 5 5, 0 1 0 0'); expect(maskPhone('+14155550100')).not.toContain('5555'); expect(findPhone('no number here', 'US')).toBeNull(); });
   it('counts time and money', () => {
-    expect([minutes(40), minutes(95), minutes(1500)]).toEqual(['40 seconds', '1 minute 35 seconds', '25 minutes']);
+    expect([40, 61, 95, 119.7, 1500].map(minutes)).toEqual(['40 seconds', '1 minute 1 second', '1 minute 35 seconds', '2 minutes', '25 minutes']);
     expect(billedMinutes(61)).toBe(2);
     const cfg = loadConfig({ ...env, OUTBOUND_RATES: '{"+91":0.05,"+9144":0.04}' });
     expect([outboundRate(cfg, '+12125550123'), outboundRate(cfg, '+914412345'), outboundRate(cfg, '+44201234')]).toEqual([1.4, 4, 10]);

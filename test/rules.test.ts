@@ -121,7 +121,7 @@ describe('the web', () => {
     expect(codes.at(-1)).toBe(429);
   });
   it('serves its static files', async () => {
-    for (const f of ['site.css', 'console.js', 'icon.svg', 'hold.mp3', 'archivo.woff2']) expect((await as(`/assets/${f}`)).status).toBe(200);
+    for (const f of ['site.css', 'site.js', 'share.png', 'icon-180.png', 'icon.svg', 'hold.mp3', 'archivo.woff2']) expect((await as(`/assets/${f}`)).status).toBe(200);
     expect((await as('/healthz')).status).toBe(200);
   });
 });

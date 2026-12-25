@@ -22,7 +22,7 @@ One Node process, one Postgres database, two Twilio numbers.
 | `src/calls` | The live sessions and the switchboard |
 | `src/telephony` | The only code that knows Twilio |
 | `src/db` | Schema and queries |
-| `src/web` | Webhooks, report, console |
+| `src/web` | Webhooks, website, report, console |
 | `src/mock` | The practice business |
 | `sim` | A stand-in for Twilio |
 
@@ -32,11 +32,25 @@ One Node process, one Postgres database, two Twilio numbers.
 
 **When unsure, ask.** Ringing someone for a recording is the most expensive mistake. When a line only might be a person, the assistant says it is an assistant and asks if someone is there. A recording cannot answer.
 
+**A slip written on the website dials nobody.** It waits, encrypted, for up to 30 minutes until its author phones in with its code. That call proves the phone is theirs without a login or a text message, and gets a spoken yes. A phone that keeps guessing codes is refused for an hour.
+
+**The tail of a menu is not a menu.** Keys are pressed as soon as the right option is clear, and some systems keep reading. Options that arrive just after a press and only repeat or go back are ignored, and "please hold" beats pressing a key it is unsure of.
+
 **Ring early.** The user's phone starts ringing while the assistant is still introducing itself. That overlap is most of the difference between a representative who waits and one who hangs up.
 
 **The bridge is a clean ending, not a redirect.** Conversation Relay has a documented way to end: it sends `handoffData` to the action URL, which returns new TwiML. Returning a conference there avoids redirecting a live call from outside.
 
 **Recording starts after the person is told**, pauses during a transfer until the next person is told, and stops if anyone objects.
+
+**A promise is evidence, so nobody may invent one.** `src/brain/promises.ts` finds them with rules. The model may point out others, but only an exact sentence from the transcript is kept, and code works out the date. "I could offer you" is not a promise. The person's name comes from their own greeting.
+
+**Nobody is rung twice for nothing.** The check-back is agreed in the read-back of the first call. It rings inside waking hours, once more the next day if missed, and then only sends a text. It does not name the business until you say it is a good time, because a voicemail or someone else may have answered. "Stop" ends it.
+
+**The call back carries the whole story.** Each broken promise points at the call that quoted it, so a second or third call can say "it is the second date they have been given". The report shows the same chain. Your phone rings later on these calls, because the quote takes longer to say and you should not pick up to silence.
+
+**The practice line skips the wait.** The due day comes `PRACTICE_CHECK_SECONDS` after the call, once, so a person who only dials hears the full loop in one sitting.
+
+**Conversation Relay rather than Agent Connect.** Agent Connect suits an agent that talks with your customer. This one mostly listens to machines: it needs partial speech, `sendDigits` at the right moment, long silence, and an exit into a conference. We found all four documented for Conversation Relay and not for Agent Connect.
 
 **One table decides every status change** (`src/domain/state.ts`). Each change names the status it expects to replace, so a hang-up and an answer arriving together cannot both win.
 
@@ -53,10 +67,11 @@ One Node process, one Postgres database, two Twilio numbers.
 | A machine asks for a secret | Rings the user and joins them to the machine |
 | The person refuses assistants | Apologises, hangs up, blocks the number for good |
 | Model slow, down or declining | Rules answer |
+| You miss the check-back call | Rings once more the next day, then sends a text |
 
 ## Security and privacy
 
-Every webhook and socket must carry a valid Twilio signature, and sockets also carry a token bound to their errand. Account numbers are encrypted with AES-256-GCM. Card numbers are stripped from transcripts. Report links hold 192 random bits; the spoken code needs the phone's last four digits and is rate limited. The console sits behind a password. Recordings, transcripts and account numbers are deleted after `RETENTION_DAYS`.
+Every webhook and socket must carry a valid Twilio signature, and sockets also carry a token bound to their errand. Account numbers are encrypted with AES-256-GCM. Card numbers are stripped from transcripts. Report links hold 192 random bits; the spoken code needs the phone's last four digits and is rate limited. The website keeps one cookie, the list of report links this browser opened, which scripts cannot read. Callers can delete a finished call: the recording at Twilio, transcript, reference, promises, brief and account numbers go, and the cost, the result and the phone that asked stay. The console sits behind a password. Recordings, transcripts and account numbers are deleted after `RETENTION_DAYS`.
 
 ## What is proven and what is not
 
@@ -72,6 +87,7 @@ Every webhook and socket must carry a valid Twilio signature, and sockets also c
 | 6. Cost of calling India | Open. Check the console and set `OUTBOUND_RATES`; until then unlisted countries are costed at $0.10 a minute |
 | 7. Indian caller ID | Open. Not needed for the demo |
 | 8, 9. Dialling from abroad, Devpost forms | See the submission checklist |
+| Promises heard through real speech recognition | Open. The rules pass the examples in `test/promises.test.ts`, which we wrote ourselves |
 | 10. Terms of service of a business | Each call is one person's request, disclosed, and a refusal is permanent |
 
 Differences from the build brief: Node 22 instead of 20, which reached end of life in April 2026. Costs also count conference minutes, at $0.0018 per person per minute, which the brief left out; confirm that figure on Twilio's price list.

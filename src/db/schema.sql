@@ -162,6 +162,40 @@ create table if not exists reminders (
   sent_at timestamptz
 );
 
+-- An errand written on the website, waiting for its author to call in and confirm it.
+create table if not exists drafts (
+  id uuid primary key,
+  code text not null,
+  token text not null unique,
+  body text not null,                     -- AES-256-GCM ciphertext of the form
+  created_at timestamptz not null,
+  expires_at timestamptz not null,
+  errand_id uuid references errands(id)
+);
+create index if not exists drafts_code on drafts(code, expires_at);
+
+-- What a business said it would do, in its own words, and whether it did.
+create table if not exists promises (
+  id uuid primary key,
+  errand_id uuid not null references errands(id),
+  quote text not null,
+  who text,
+  said_at timestamptz not null,
+  due_at timestamptz not null,
+  dated boolean not null,                 -- false: they gave no date, so due_at is only when to ask
+  status text not null default 'waiting' check (status in ('waiting','kept','broken','dropped')),
+  ask_at timestamptz,                     -- when to ring the customer next, null when settled or given up
+  asks integer not null default 0,
+  call_sid text,
+  chased_by uuid references errands(id),  -- the call that quoted it back to them
+  unique (errand_id, quote)
+);
+create index if not exists promises_due on promises(ask_at) where status = 'waiting';
+create index if not exists promises_chased on promises(chased_by);
+
+-- Moved forward by any pause, so said_at minus this is a position in the audio.
+alter table call_legs add column if not exists recording_started_at timestamptz;
+
 create table if not exists blocklist (
   number_e164 text primary key,
   reason text not null,

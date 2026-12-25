@@ -73,3 +73,10 @@ export async function localHours(e164: string, at: Date): Promise<number[]> {
     } catch { return []; }
   });
 }
+
+/** The one timezone a number belongs to. UTC when it could be several, because a wrong local time is worse than none. */
+export async function zoneOf(e164: string): Promise<string> {
+  const parsed = parsePhoneNumberFromString(e164);
+  const zones = parsed ? await timezones(parsed as any).catch(() => null) : null;
+  return zones?.length === 1 ? zones[0]! : 'UTC';
+}

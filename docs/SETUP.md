@@ -72,16 +72,20 @@ Then:
 npm run setup:twilio -- --apply
 ```
 
+Open `/console/setup`. It lists what is still missing before strangers use it, such as `OPERATOR_NAME` and `CONTACT_EMAIL` for the privacy and terms pages.
+
 ## 5. Prove it, in this order
 
 These are the things a simulator cannot answer. Do them before anything else, and write down what you see.
 
 1. **Call the practice number directly** from your phone. You should hear the menu, be able to press 4 then 3, hear music, and reach Maya.
 2. **Call the main number** and hand off the practice errand. Watch `/console`. Your phone should ring within about 75 seconds of the hold starting, and you should be talking to Maya.
-3. **Check the report**: recording plays, transcript is right, reference number matches.
-4. **Let it ring out** on a second try. It should ask Maya for a callback number.
-5. **Set `MOCK_REP_NUMBER`** to a friend's phone and try again with a real person answering.
-6. **Call one real business.** Add its number to `ALLOWED_TARGETS`, choose one with a menu, and tell the person who answers what this is.
+3. **Hand one off on the website.** On a phone, press *Call and confirm*: the code should key itself in after the greeting starts. Some phones drop the pauses; then key it in by hand.
+4. **Check the report**: recording plays, transcript is right, reference number matches.
+5. **Let it ring out** on a second try. It should ask Maya for a callback number.
+6. **Set `MOCK_REP_NUMBER`** to a friend's phone and try again with a real person answering.
+7. **Go round again.** Ask for the practice line to *chase a refund*. About a minute after you hang up it should ring you, pretend the day has come, and call them back quoting the first person. Set `PRACTICE_CHECK_SECONDS=0` to switch that off, or `CHECK_BACK=false` to never ring about promises.
+8. **Call one real business.** Add its number to `ALLOWED_TARGETS`, choose one with a menu, and tell the person who answers what this is.
 
 ## When something is wrong
 

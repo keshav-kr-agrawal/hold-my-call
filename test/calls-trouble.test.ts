@@ -47,4 +47,31 @@ describe.concurrent('what goes wrong', () => {
     expect(e).toMatchObject({ status: 'abandoned', outcome: 'abandoned' });
     expect(w.net.lines.get(e.runtime.targetCallSid!)!.over).toBe(true);
   }));
+
+  it('does not take the tail of a menu it already answered for a new one', () => withWorld({}, async (w) => {
+    w.net.book[SHOP] = { answer: new Business(async (b) => {
+      await b.say('For sales, press 1.', 'To cancel your service, press 3.');
+      await b.wait(4_000);
+      await b.say('To hear these options again, press 9.', 'To return to the main menu, press star.');
+      await b.wait(4_000);
+      await b.say('Please hold while we connect you to the next available advisor.');
+      await b.wait(15_000);
+    }) };
+    const e = await ask(w, 'Cancel my plan, call 212 555 0123.');
+    await reaches(w, e.id, 'on_hold');
+    expect((await w.repo.errand(e.id))!.runtime.steps!.map((s) => s.digit)).toEqual(['3']);
+    await w.sb.kill(e.id, 'operator');
+    await finished(w, e.id);
+  }));
+  it('holds when told to, instead of pressing a key it is unsure of', () => withWorld({}, async (w) => {
+    w.net.book[SHOP] = { answer: new Business(async (b) => {
+      await b.say('For our opening times, press 1.', 'For our address, press 2.', 'Or please hold for the next available advisor.');
+      await b.wait(20_000);
+    }) };
+    const e = await ask(w, 'Cancel my plan, call 212 555 0123.');
+    await reaches(w, e.id, 'on_hold');
+    expect((await w.repo.errand(e.id))!.runtime.steps ?? []).toEqual([]);
+    await w.sb.kill(e.id, 'operator');
+    await finished(w, e.id);
+  }));
 });

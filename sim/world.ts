@@ -16,6 +16,7 @@ export async function makeWorld(o: { scale?: number; port?: number; env?: Record
   if (o.scale) clock.setScale(o.scale);
   const authToken = randomBytes(16).toString('hex');
   const cfg: Config = loadConfig({
+    PRACTICE_CHECK_SECONDS: '0',
     PUBLIC_URL: 'https://sim.holdmycall.test', TWILIO_ACCOUNT_SID: 'ACsimulated', TWILIO_AUTH_TOKEN: authToken,
     MAIN_NUMBER: MAIN, MOCK_NUMBER: PRACTICE, ENCRYPTION_KEY: randomBytes(32).toString('base64'), CONSOLE_PASSWORD: 'simulator-only',
     LOG_LEVEL: 'silent', ...o.env,
@@ -64,7 +65,7 @@ export class Actor implements Person {
   gone = false;
   private used = new Set<number>();
   constructor(private rules: { when: RegExp; say?: string; press?: string; hangup?: boolean; always?: boolean; times?: number }[], private onLine?: (who: 'hears' | 'says', text: string) => void) {}
-  answered(line: Line) { this.line = line; this.gone = false; }
+  answered(line: Line) { this.line = line; this.gone = false; this.used.clear(); }
   hungUp() { this.gone = true; }
   digits(d: string) { this.keys.push(d); }
   hear(text: string, line: Line) {

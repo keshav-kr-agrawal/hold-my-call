@@ -57,7 +57,7 @@ describe('the model', () => {
     expect(await f.brain.classify('Hello?', { onHold: true, recent: [] }, use)).toBeNull();
   });
   it('writes the report with fallbacks on', async () => {
-    const f = await fake(() => ({ text: '{"summary":"They will cancel on Friday.","reference_number":null,"outcome":"connected"}' }));
+    const f = await fake(() => ({ text: '{"promises":["They will cancel it on Friday."],"summary":"They will cancel on Friday.","reference_number":null,"outcome":"connected"}' }));
     expect((await f.brain.report({ brief: {}, outcome: 'connected', transcript: '' } as any, use))!.summary).toContain('Friday');
     expect(f.asked[0]).toMatchObject({ model: 'claude-opus-5-6', fallbacks: 'default' });
     expect(f.asked[0].beta).toContain('server-side-fallback');

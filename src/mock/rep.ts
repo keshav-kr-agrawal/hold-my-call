@@ -6,12 +6,14 @@ import type { Switchboard } from '../calls/switchboard.js';
 import { sayCode } from '../domain/phone.js';
 
 export const DEPARTMENTS = {
-  sales: { name: 'sales', opener: 'Hello, Northwind Broadband sales, this is Tom. How can I help?' },
-  billing: { name: 'billing', opener: 'Hello, you are through to billing, this is Priya. How can I help you today?' },
-  repairs: { name: 'repairs', opener: 'Hi there, Northwind repairs, this is Sam speaking. What can I do for you?' },
-  retention: { name: 'cancellations', opener: 'Hello, Northwind cancellations, this is Maya. How can I help?' },
+  sales: { name: 'sales', people: ['Tom', 'Aisha'], opener: 'Hello, Northwind Broadband sales, this is %. How can I help?' },
+  billing: { name: 'billing', people: ['Priya', 'Daniel'], opener: 'Hello, you are through to billing, this is %. How can I help you today?' },
+  repairs: { name: 'repairs', people: ['Sam', 'Grace'], opener: 'Hi there, Northwind repairs, this is % speaking. What can I do for you?' },
+  retention: { name: 'cancellations', people: ['Maya', 'Leo'], opener: 'Hello, Northwind cancellations, this is %. How can I help?' },
 } as const;
 export type Department = keyof typeof DEPARTMENTS;
+/** Call twice and somebody else picks up, as they do. */
+const shifts: Partial<Record<Department, number>> = {};
 
 /**
  * The person at the end of the practice line. Follows a script, or improvises from the same facts
@@ -22,7 +24,10 @@ export class RepSession {
   private timers = new Timers();
   private dept: Department = 'retention';
   private step = 0;
+  private name = '';
   private told = false;
+  /** The assistant quoted a promise this company did not keep. */
+  private owed = false;
   /** The customer has joined, so what we hear now is a person, not the assistant. */
   private joined = false;
   private patience = 0;
@@ -44,7 +49,11 @@ export class RepSession {
     const d = s.customParameters?.dept ?? '';
     if (!(d in DEPARTMENTS) || !this.sb.d.vault.verify(`rep:${d}`, s.customParameters?.sig ?? '')) return void this.relay.end({ reason: 'over' });
     this.dept = d as Department;
-    if (s.connectionType !== 'reconnect') this.say(DEPARTMENTS[this.dept].opener);
+    if (s.connectionType !== 'reconnect') {
+      const { people, opener } = DEPARTMENTS[this.dept];
+      this.name = people[(shifts[this.dept] = (shifts[this.dept] ?? -1) + 1) % people.length]!;
+      this.say(opener.replace('%', this.name));
+    }
     this.timers.set('limit', 5 * 60_000, () => this.bye('I am sorry, I have another caller waiting. Thank you for calling Northwind. Goodbye.'));
   }
 
@@ -84,7 +93,8 @@ export class RepSession {
 
   /** What the assistant hears while the customer's phone is ringing. */
   private toAssistant(text: string) {
-    if (/on the line now/i.test(text)) { this.joined = true; return this.say('Hello, thanks for joining. How can I help you today?'); }
+    if (/\bI quote\b/i.test(text)) { this.owed = this.told = true; return this.say('Thank you for telling me. I can see it on that reference, and I am sorry. I will wait for them.'); }
+    if (/on the line now/i.test(text)) { this.joined = true; return this.say(this.owed ? 'Hello, thanks for joining. You do not need to start again. I have the reference in front of me, and what you were told. Shall I put it right now?' : 'Hello, thanks for joining. How can I help you today?'); }
     if (this.dept === 'billing' && !this.told) { this.told = true; return this.say('Before I can open the account, can I take the date of birth on it?'); }
     if (!this.told) { this.told = true; return this.say('Sure, no problem. I will wait for them.'); }
     this.timers.set('silence', 25_000, () => this.say('Hello, are you still there?'));
@@ -92,6 +102,7 @@ export class RepSession {
 
   private script(text: string): string {
     const s = this.step++;
+    if (this.owed && s < 3) { this.step = 3; return `It was never sent to the right team, and that is our mistake. I have moved it to the front, and it will be done by the end of tomorrow. Your new reference number is ${sayCode(this.ref)}. Is there anything else?`; }
     if (s === 0) return 'I can help you with that. Could you confirm the postcode on the account for me?';
     if (this.dept === 'retention') {
       if (s === 1) return 'Thank you, that matches. Before I close the account, I can offer you twelve months at half price. Would you like that, or shall I go ahead with the cancellation?';
@@ -108,10 +119,11 @@ export class RepSession {
 
   private persona(): string {
     return [
-      `You play a call centre representative at Northwind Broadband, a fictional company, in the ${DEPARTMENTS[this.dept].name} team. This is a practice line that lets people try a phone assistant.`,
+      `You play ${this.name}, a call centre representative at Northwind Broadband, a fictional company, in the ${DEPARTMENTS[this.dept].name} team. This is a practice line that lets people try a phone assistant.`,
       'Speak one or two short, natural sentences. No lists, no symbols. Stay in character and stay on broadband matters. If asked for anything else, say you can only help with their Northwind account.',
       'First ask for the postcode on the account, and accept any answer. Never ask for card details, passwords or codes.',
-      this.dept === 'retention' ? 'Offer twelve months at half price once. If they still want to cancel, the service ends on the last day of this month with nothing more to pay.' : '',
+      this.owed ? 'The assistant has just told you about a promise your company made and did not keep. Do not make the customer repeat it, and do not ask for the postcode. Apologise once, say it was never sent to the right team, and that it will be done by the end of tomorrow.' : '',
+      this.dept === 'retention' && !this.owed ? 'Offer twelve months at half price once. If they still want to cancel, the service ends on the last day of this month with nothing more to pay.' : '',
       this.dept === 'billing' ? 'Refunds reach the customer within five working days.' : '',
       this.dept === 'repairs' ? 'You can book an engineer for Thursday, between eight and twelve.' : '',
       `Once it is resolved, give the reference number, written exactly as "${sayCode(this.ref)}", and ask if there is anything else.`,
